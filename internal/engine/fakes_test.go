@@ -119,9 +119,11 @@ func (d *fakeDialog) snapshot() (responses []int, answered bool, byes int) {
 type fakeMedia struct {
 	opts port.MediaOptions
 
-	mu     sync.Mutex
-	sent   int
-	closed bool
+	mu      sync.Mutex
+	sent    int
+	marks   []string
+	cleared int
+	closed  bool
 }
 
 type fakeMediaFactory struct {
@@ -146,13 +148,23 @@ func (m *fakeMedia) Reoffer(offer []byte) ([]byte, error) {
 	}
 	return []byte("answer"), nil
 }
-func (m *fakeMedia) Start()                       {}
-func (m *fakeMedia) Codec() string                { return "PCMA" }
-func (m *fakeMedia) SRTP() bool                   { return m.opts.SRTP == sipstage.SRTPRequired }
-func (m *fakeMedia) LocalAddr() string            { return "192.0.2.1:20000" }
-func (m *fakeMedia) RemoteAddr() string           { return "203.0.113.7:30000" }
-func (m *fakeMedia) Mark(string)                  {}
-func (m *fakeMedia) Clear()                       {}
+func (m *fakeMedia) Start()             {}
+func (m *fakeMedia) Codec() string      { return "PCMA" }
+func (m *fakeMedia) SRTP() bool         { return m.opts.SRTP == sipstage.SRTPRequired }
+func (m *fakeMedia) LocalAddr() string  { return "192.0.2.1:20000" }
+func (m *fakeMedia) RemoteAddr() string { return "203.0.113.7:30000" }
+func (m *fakeMedia) Mark(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.marks = append(m.marks, name)
+}
+
+func (m *fakeMedia) Clear() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cleared++
+}
+
 func (m *fakeMedia) Play(string, port.Clip, bool) {}
 
 func (m *fakeMedia) SendDTMF(string, time.Duration, time.Duration) error { return nil }
@@ -180,6 +192,9 @@ func (m *fakeMedia) Close() {
 type fakeOutDialog struct {
 	info  sipstage.CallInfo
 	steps chan int
+	// ignoreCancel keeps WaitAnswer waiting for a final response after the
+	// call is given up, like a 200 that crosses the CANCEL.
+	ignoreCancel bool
 
 	mu        sync.Mutex
 	cancelled bool
@@ -201,9 +216,13 @@ func (d *fakeOutDialog) SendDTMF(context.Context, rune, time.Duration) error {
 func (d *fakeOutDialog) end() { d.doneOnce.Do(func() { close(d.done) }) }
 
 func (d *fakeOutDialog) WaitAnswer(ctx context.Context, onProgress func(int, string, []byte)) ([]byte, error) {
+	cancelled := ctx.Done()
+	if d.ignoreCancel {
+		cancelled = nil
+	}
 	for {
 		select {
-		case <-ctx.Done():
+		case <-cancelled:
 			d.mu.Lock()
 			d.cancelled = true
 			d.mu.Unlock()
@@ -254,13 +273,16 @@ type fakeDialer struct {
 	dialogs []*fakeOutDialog
 	// onDial runs while the INVITE is being sent.
 	onDial func()
+	// ignoreCancel is copied to every dialog (see fakeOutDialog).
+	ignoreCancel bool
 }
 
 func (f *fakeDialer) Dial(_ context.Context, req sipstage.DialRequest, _ []byte) (port.OutboundDialog, error) {
 	d := &fakeOutDialog{
-		info:  sipstage.CallInfo{RequestURI: req.Target, From: "sip:" + req.From + "@192.0.2.1", SIPCallID: "out-1"},
-		steps: make(chan int),
-		done:  make(chan struct{}),
+		info:         sipstage.CallInfo{RequestURI: req.Target, From: "sip:" + req.From + "@192.0.2.1", SIPCallID: "out-1"},
+		steps:        make(chan int),
+		done:         make(chan struct{}),
+		ignoreCancel: f.ignoreCancel,
 	}
 	f.mu.Lock()
 	f.dialogs = append(f.dialogs, d)

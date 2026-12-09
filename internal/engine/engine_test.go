@@ -379,9 +379,23 @@ func TestShutdownEndsEverything(t *testing.T) {
 }
 
 func TestMatchNumber(t *testing.T) {
-	assert.True(t, matchNumber("*", "123"))
-	assert.True(t, matchNumber("9*", "9123"))
-	assert.False(t, matchNumber("9*", "8123"))
-	assert.True(t, matchNumber("5550100", "5550100"))
-	assert.False(t, matchNumber("555", "5550100"))
+	for _, tc := range []struct {
+		pattern, value string
+		want           bool
+	}{
+		{"*", "123", true},
+		{"9*", "9123", true},
+		{"9*", "8123", false},
+		{"5550100", "5550100", true},
+		{"555", "5550100", false},
+		{"5550100", "555", false},
+		{"10.*", "10.0.0.1", true},
+		{"10.*", "100.0.0.1", false},
+		{"198.51.100.187", "198.51.100.187", true},
+		{"", "", true},
+	} {
+		t.Run(tc.pattern+"/"+tc.value, func(t *testing.T) {
+			assert.Equal(t, tc.want, matchNumber(tc.pattern, tc.value))
+		})
+	}
 }
