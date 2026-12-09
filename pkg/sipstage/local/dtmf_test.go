@@ -78,3 +78,18 @@ func TestDTMFBothMethods(t *testing.T) {
 	st := lastStats(aEvents)
 	assert.Zero(t, st.RxLost, "event packets are not mistaken for loss")
 }
+
+// SIP INFO also works from the caller's side of the dialog, which sends it
+// to the callee's Contact.
+func TestDTMFInfoFromCaller(t *testing.T) {
+	p := startPlatform(t)
+	_, out, aEvents, bEvents := connect(t, p, sipstage.SessionOptions{Audio: sipstage.AudioNone})
+
+	require.NoError(t, out.SendDTMF(t.Context(), sipstage.DTMFRequest{Digits: "*0", Method: sipstage.DTMFInfo, Gap: 10 * time.Millisecond}))
+	received := dtmfs(t, aEvents, sipstage.KindMediaDTMFRx, 2)
+	assert.Equal(t, "*0", digitsOf(received))
+	assert.Equal(t, sipstage.DTMFInfo, received[0].Method)
+	sent := dtmfs(t, bEvents, sipstage.KindMediaDTMFTx, 2)
+	assert.Empty(t, sent[0].Error)
+	assert.Empty(t, sent[1].Error)
+}

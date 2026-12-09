@@ -34,19 +34,28 @@ func (d *handlers) get() port.DialogHandlers {
 	return port.DialogHandlers{}
 }
 
-// establish registers an established dialog under its sipgo ID so requests
-// inside it reach its call.
-func (s *Server) establish(id string, d *handlers) (forget func()) {
-	s.established.Store(id, d)
-	return func() { s.established.CompareAndDelete(id, d) }
+// Dialog roles. sipgo gives both ends of a dialog the same ID, so a call
+// the platform places to itself has a UAS and a UAC dialog under one ID;
+// the role in the key keeps them apart.
+const (
+	roleUAS = "uas:"
+	roleUAC = "uac:"
+)
+
+// establish registers an established dialog under its role and sipgo ID so
+// requests inside it reach its call.
+func (s *Server) establish(role, id string, d *handlers) (forget func()) {
+	key := role + id
+	s.established.Store(key, d)
+	return func() { s.established.CompareAndDelete(key, d) }
 }
 
 // inDialog finds the dialog of an in-dialog request, received either as
 // the callee (UAS) or the caller (UAC) of the dialog. Requests that match
 // no dialog get 481.
 func (s *Server) inDialog(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) (port.DialogHandlers, bool) {
-	for _, id := range dialogIDs(req) {
-		if d, ok := s.established.Load(id); ok {
+	for _, key := range dialogKeys(req) {
+		if d, ok := s.established.Load(key); ok {
 			return d.(*handlers).get(), true
 		}
 	}
@@ -56,15 +65,17 @@ func (s *Server) inDialog(ctx context.Context, req *sip.Request, tx sip.ServerTr
 	return port.DialogHandlers{}, false
 }
 
-func dialogIDs(req *sip.Request) []string {
-	var ids []string
+// dialogKeys returns the keys a request's dialog may be established under:
+// as the UAS, the local tag is in To; as the UAC, it is in From.
+func dialogKeys(req *sip.Request) []string {
+	var keys []string
 	if id, err := sip.DialogIDFromRequestUAS(req); err == nil {
-		ids = append(ids, id)
+		keys = append(keys, roleUAS+id)
 	}
 	if id, err := sip.DialogIDFromRequestUAC(req); err == nil {
-		ids = append(ids, id)
+		keys = append(keys, roleUAC+id)
 	}
-	return ids
+	return keys
 }
 
 // isInDialog reports whether a request belongs to an existing dialog.

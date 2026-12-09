@@ -40,7 +40,8 @@ type Server struct {
 	srv *sipgo.Server
 	// transports is set by Start and not changed afterwards.
 	transports atomic.Pointer[[]*transport]
-	// established maps sipgo dialog IDs to answered dialogs (*handlers).
+	// established maps role-prefixed sipgo dialog IDs to answered dialogs
+	// (*handlers); see establish.
 	established sync.Map
 
 	ready   atomic.Bool
@@ -279,7 +280,7 @@ func (s *Server) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	d := newDialog(req, dlg, s.log)
 	unregister := traces.register(d.info.SIPCallID, s, &d.traceBuffer)
 	defer unregister()
-	defer s.establish(dlg.ID, &d.handlers)()
+	defer s.establish(roleUAS, dlg.ID, &d.handlers)()
 
 	s.log.DebugContext(ctx, "INVITE received", "request_uri", req.Recipient.String())
 	s.handler(d)

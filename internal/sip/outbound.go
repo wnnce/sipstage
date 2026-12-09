@@ -160,7 +160,7 @@ func (d *OutDialog) WaitAnswer(ctx context.Context, onProgress func(code int, re
 	if err != nil {
 		return nil, fmt.Errorf("sip: wait answer: %w", err)
 	}
-	d.forget = d.srv.establish(d.dlg.ID, &d.handlers)
+	d.forget = d.srv.establish(roleUAC, d.dlg.ID, &d.handlers)
 	return d.dlg.InviteResponse.Body(), nil
 }
 
