@@ -3,6 +3,7 @@ package config
 import (
 	"net/netip"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -103,4 +104,25 @@ func TestExampleConfigIsValid(t *testing.T) {
 		"SIPSTAGE_TOKEN": "local-sipstage-token-0123456789",
 	}))
 	require.NoError(t, err)
+}
+
+func TestLoad(t *testing.T) {
+	t.Run("reads the file and the environment", func(t *testing.T) {
+		t.Setenv("REGION", "local")
+		path := filepath.Join(t.TempDir(), "sipd.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(minimal), 0o600))
+		cfg, err := Load(path)
+		require.NoError(t, err)
+		assert.Equal(t, "local", cfg.Region)
+	})
+	t.Run("missing file", func(t *testing.T) {
+		_, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+	t.Run("invalid content", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "sipd.yaml")
+		require.NoError(t, os.WriteFile(path, []byte("region: [unterminated"), 0o600))
+		_, err := Load(path)
+		assert.ErrorContains(t, err, "config: decode")
+	})
 }
