@@ -20,10 +20,19 @@ func TestAuthenticator(t *testing.T) {
 		_, _ = w.Write([]byte(p.Name))
 	}))
 
-	for _, header := range [][]string{nil, {"Authorization", "Bearer bad-token"}, {"Authorization", "good-token"}} {
-		status, body := apitest.Do(t, h, http.MethodGet, "/", nil, header...)
-		assert.Equal(t, http.StatusUnauthorized, status, header)
-		assert.Equal(t, "unauthorized", apitest.Decode[api.Error](t, body).Code)
+	for name, header := range map[string][]string{
+		"no header":        nil,
+		"unknown token":    {"Authorization", "Bearer bad-token"},
+		"no bearer scheme": {"Authorization", "good-token"},
+		"lowercase scheme": {"Authorization", "bearer good-token"},
+		"empty token":      {"Authorization", "Bearer "},
+		"token prefix":     {"Authorization", "Bearer good"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, body := apitest.Do(t, h, http.MethodGet, "/", nil, header...)
+			assert.Equal(t, http.StatusUnauthorized, status)
+			assert.Equal(t, "unauthorized", apitest.Decode[api.Error](t, body).Code)
+		})
 	}
 	status, body := apitest.Do(t, h, http.MethodGet, "/", nil, "Authorization", "Bearer good-token")
 	assert.Equal(t, http.StatusOK, status)

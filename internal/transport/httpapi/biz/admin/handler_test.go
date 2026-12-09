@@ -29,7 +29,11 @@ func TestAdminRoutes(t *testing.T) {
 	router := chi.NewRouter()
 	Route(router, h)
 
-	status, body := apitest.Do(t, router, http.MethodGet, "/readyz", nil)
+	status, body := apitest.Do(t, router, http.MethodGet, "/healthz", nil)
+	assert.Equal(t, http.StatusOK, status, "alive before ready")
+	assert.Equal(t, api.StatusOK, apitest.Decode[api.Status](t, body).Status)
+
+	status, body = apitest.Do(t, router, http.MethodGet, "/readyz", nil)
 	assert.Equal(t, http.StatusServiceUnavailable, status)
 	assert.Equal(t, api.StatusStarting, apitest.Decode[api.Status](t, body).Status)
 	ready = true
