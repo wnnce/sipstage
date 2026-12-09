@@ -1,0 +1,17 @@
+/bin/
+/data/
+coverage.out
+*.wav
+!/testdata/**/*.wav
+!/assets/**/*.wav
+configs/*.yaml
+!configs/*.example.yaml
+.env
+*.pem
+*.key
+.idea/
+.vscode/
+
+
+# Local working notes, not published
+/docs/internal/

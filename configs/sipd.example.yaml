@@ -1,0 +1,82 @@
+# sipd example configuration. Copy to configs/sipd.yaml (git-ignored) and edit.
+# ${NAME} references are expanded from the environment (full-line comments are
+# skipped); an unset variable is a startup error. Never commit secrets here.
+
+region: ${REGION}            # e.g. cn-north, us-west; used in logs and metrics
+
+log:
+  console: true
+  format: json               # json | text (console only; files are always json)
+  level: INFO                # DEBUG | INFO | WARN | ERROR
+  file:
+    enabled: false
+    directory: data/logs
+    file_name: sipd.log
+    max_size_mb: 100
+    max_backups: 10
+    max_age_days: 14
+    compress: true
+
+admin:
+  listen: "127.0.0.1:9090"   # /healthz /readyz /version /metrics; bind privately
+
+api:
+  listen: ":8080"            # REST and WebSocket (/v1/ws)
+  tokens:
+    # One entry per consumer. Numbers lists what the owner may reserve:
+    # "9*" covers random numbers (numbers.prefix), add exact numbers as needed.
+    # dial_targets lists the hosts the owner may call (exact, "10.*" or "*").
+    - token: ${SIPSTAGE_TOKEN}
+      owner: demo
+      numbers: ["9*"]
+      dial_targets: ["127.0.0.1"]
+
+sip:
+  public_ip: ${PUBLIC_IP}    # used in Via, Contact and From
+  # At most one listener per transport. Calls are placed over the transport
+  # the target names (";transport=tcp|tls" or "sips:"), which must be listed.
+  # srtp is the SDES-SRTP policy for calls on the transport:
+  #   off       plain RTP only (default)
+  #   optional  answer SRTP or plain as offered; offer plain
+  #   required  SRTP only; offer SRTP. Other offers get 488.
+  # call.dial can override it per call.
+  transports:
+    - transport: udp
+      listen: "0.0.0.0:5060"
+    # - transport: tcp
+    #   listen: "0.0.0.0:5060"
+    # - transport: tls
+    #   listen: "0.0.0.0:5061"
+    #   srtp: required
+    #   cert_file: /certs/tls.crt   # server certificate (PEM)
+    #   key_file: /certs/tls.key
+    #   ca_file: ""                 # roots for servers we dial; system roots when empty
+    #   skip_verify: false          # testing only: accept any server certificate
+  allowed_sources: []        # SBC egress networks, e.g. [198.51.100.187/32]; empty accepts anyone
+  user_agent: sipstage
+
+media:
+  bind_ip: 0.0.0.0
+  public_ip: ${PUBLIC_IP}    # advertised in SDP
+  port_min: 20000
+  port_max: 29999
+
+numbers:
+  prefix: "9"                # random numbers look like 9XXXXXXXXXX
+  digits: 10
+  default_ttl: 2m
+  max_ttl: 30m
+  max_active: 10000
+
+calls:
+  max_duration: 1h           # platform safety limit
+  media_timeout: 10s         # default for media.timeout
+  stats_interval: 5s         # media.stats period
+  rtcp_interval: 5s          # RTCP sender report period
+  event_buffer: 4096         # per-session event ring
+  frame_buffer: 50           # per-call downlink queue (1 s)
+  recording_retention: 24h
+
+storage:
+  dir: data                  # recordings/ and assets/ live here
+  history_retention: 24h

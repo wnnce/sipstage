@@ -1,0 +1,442 @@
+package client_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/wnnce/sipstage/internal/app"
+	"github.com/wnnce/sipstage/internal/config"
+	"github.com/wnnce/sipstage/internal/siptest"
+	"github.com/wnnce/sipstage/pkg/audio"
+	"github.com/wnnce/sipstage/pkg/client"
+	"github.com/wnnce/sipstage/pkg/sipstage"
+)
+
+const token = "test-token-0123456789"
+
+// httpClient does not keep connections, so servers shut down promptly.
+var httpClient = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+type platform struct {
+	srv   *app.Server
+	ws    string
+	api   string
+	admin string
+}
+
+func startServer(t *testing.T) *platform {
+	t.Helper()
+	cfg, err := config.Parse(fmt.Appendf(nil, `
+region: test
+admin: {listen: "127.0.0.1:0"}
+api:
+  listen: "127.0.0.1:0"
+  tokens: [{token: %q, owner: probe, numbers: ["9*"], dial_targets: ["127.0.0.1"]}]
+sip: {transports: [{transport: udp, listen: "127.0.0.1:0"}]}
+media: {bind_ip: 127.0.0.1, port_min: 42000, port_max: 42999}
+calls: {stats_interval: 200ms}
+storage: {dir: %q}
+`, token, t.TempDir()), func(string) (string, bool) { return "", false })
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	srv, err := app.StartServer(ctx, cfg, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, srv.Shutdown(5*time.Second))
+	})
+	return &platform{
+		srv:   srv,
+		ws:    "ws://" + srv.API.Addr().String() + "/v1/ws",
+		api:   "http://" + srv.API.Addr().String(),
+		admin: "http://" + srv.Admin.Addr().String(),
+	}
+}
+
+// eventLog keeps every event so tests can look them up in any order.
+type eventLog struct {
+	mu     sync.Mutex
+	events []sipstage.Event
+}
+
+func record(s sipstage.Session) *eventLog {
+	l := &eventLog{}
+	go func() {
+		for e := range s.Events(context.Background(), 0) {
+			l.mu.Lock()
+			l.events = append(l.events, e)
+			l.mu.Unlock()
+		}
+	}()
+	return l
+}
+
+func (l *eventLog) waitFor(t *testing.T, kind string) sipstage.Event {
+	t.Helper()
+	var found sipstage.Event
+	require.Eventually(t, func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		for _, e := range l.events {
+			if e.Kind() == kind {
+				found = e
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 5*time.Millisecond, "waiting for %s", kind)
+	return found
+}
+
+func (l *eventLog) last() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.events) == 0 {
+		return 0
+	}
+	return l.events[len(l.events)-1].Header().Seq
+}
+
+func get(t *testing.T, url string, out any) int {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := httpClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	if out != nil {
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		if w, ok := out.(*[]byte); ok {
+			*w = body
+		} else if resp.StatusCode == http.StatusOK {
+			require.NoError(t, json.Unmarshal(body, out))
+		}
+	}
+	return resp.StatusCode
+}
+
+func TestRemoteProbeFlow(t *testing.T) {
+	p := startServer(t)
+	c := client.New(p.ws, token)
+	s, err := c.Open(t.Context(), sipstage.SessionOptions{Audio: sipstage.AudioPCM16k})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	events := record(s)
+
+	r, err := s.Reserve(t.Context(), sipstage.ReserveRequest{})
+	require.NoError(t, err)
+	_, err = s.Reserve(t.Context(), sipstage.ReserveRequest{Number: "031186778285"})
+	require.ErrorIs(t, err, sipstage.ErrNumberForbidden, "the token allows only 9*")
+
+	caller := siptest.NewCaller(t)
+	type result struct {
+		call *siptest.Call
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		call, err := caller.Invite(t.Context(), p.srv.SIP.Addr(sipstage.TransportUDP), r.Number)
+		done <- result{call, err}
+	}()
+
+	incoming := events.waitFor(t, sipstage.KindCallIncoming).(*sipstage.CallIncoming)
+	call, ok := s.Call(incoming.CallID)
+	require.True(t, ok)
+	assert.Equal(t, r.Number, call.Info().Number)
+	require.NoError(t, call.Ring(t.Context()))
+	require.NoError(t, call.EarlyMedia(t.Context()))
+	assert.Equal(t, sipstage.StateEarly, call.State())
+	events.waitFor(t, sipstage.KindCallEarlyMedia)
+	require.NoError(t, call.Answer(t.Context()))
+	assert.Equal(t, sipstage.StateAnswered, call.State())
+	res := <-done
+	require.NoError(t, res.err)
+	assert.Equal(t, []int{180, 183, 200}, res.call.Responses())
+
+	// Uplink: 16 kHz from the consumer, resampled by the platform.
+	require.NoError(t, call.DetectSpeech(t.Context(), &audio.SpeechConfig{ThresholdDBFS: -45, MinSpeech: 60 * time.Millisecond, MinSilence: 300 * time.Millisecond}))
+	require.NoError(t, call.StartRecording(t.Context(), sipstage.RecordRequest{}))
+	tone := audio.Tone(440, audio.FrameDuration, audio.Rate16k, 8000)
+	for range 10 {
+		require.NoError(t, call.SendAudio(t.Context(), sipstage.AudioFrame{Format: sipstage.AudioPCM16k, Data: audio.EncodePCM16LE(nil, tone)}))
+	}
+	require.NoError(t, call.Mark(t.Context(), "spoken"))
+
+	heard := make(chan float64, 1)
+	go func() {
+		_, level := res.call.Receive(300 * time.Millisecond)
+		heard <- level
+	}()
+	res.call.SendTone(25, 8000)
+	assert.Greater(t, <-heard, -40.0, "the caller hears what the consumer sent")
+
+	events.waitFor(t, sipstage.KindMediaMark)
+	speech := events.waitFor(t, sipstage.KindMediaSpeechStart)
+	answered := events.waitFor(t, sipstage.KindCallAnswered)
+	assert.Greater(t, speech.Header().At, answered.Header().At)
+
+	// The caller's tone arrives intact: the platform writes pooled frames
+	// without copying them, and the consumer releases each one.
+	require.Eventually(t, func() bool { return len(call.Audio()) > 0 }, 2*time.Second, 5*time.Millisecond)
+	loudest := audio.SilenceDBFS
+	for range len(call.Audio()) {
+		f := <-call.Audio()
+		assert.Equal(t, sipstage.AudioPCM16k, f.Format)
+		assert.Len(t, f.Data, 2*audio.SamplesPerFrame(audio.Rate16k))
+		assert.Positive(t, f.At)
+		loudest = max(loudest, audio.DBFS(audio.DecodePCM16LE(nil, f.Data)))
+		f.Release()
+	}
+	assert.Greater(t, loudest, -40.0, "the caller's tone reached the consumer")
+
+	require.NoError(t, call.SendDTMF(t.Context(), sipstage.DTMFRequest{Digits: "4"}))
+	dtmf := events.waitFor(t, sipstage.KindMediaDTMFTx).(*sipstage.MediaDTMF)
+	assert.Equal(t, "4", dtmf.Digit)
+	assert.Equal(t, 100*time.Millisecond, dtmf.Duration)
+
+	require.NoError(t, call.StopRecording(t.Context()))
+	rec := events.waitFor(t, sipstage.KindRecordingReady).(*sipstage.RecordingReady)
+	require.NoError(t, call.Hangup(t.Context()))
+	ended := events.waitFor(t, sipstage.KindCallEnded).(*sipstage.CallEnded)
+	assert.Equal(t, sipstage.CauseLocalHangup, ended.Cause)
+	<-call.Done()
+	assert.ErrorIs(t, call.Hangup(t.Context()), sipstage.ErrCallEnded)
+
+	// REST: history, events and the recording.
+	var calls struct {
+		Calls []struct {
+			ID    string `json:"id"`
+			Cause string `json:"cause"`
+		} `json:"calls"`
+	}
+	require.Equal(t, http.StatusOK, get(t, p.api+"/v1/calls?number="+r.Number, &calls))
+	require.Len(t, calls.Calls, 1)
+	assert.Equal(t, sipstage.CauseLocalHangup, calls.Calls[0].Cause)
+
+	var log struct {
+		Events []map[string]any `json:"events"`
+	}
+	require.Equal(t, http.StatusOK, get(t, p.api+"/v1/calls/"+incoming.CallID+"/events", &log))
+	assert.Equal(t, "call.incoming", log.Events[0]["type"])
+
+	var wav []byte
+	require.Equal(t, http.StatusOK, get(t, p.api+"/v1/recordings/"+rec.RecordingID, &wav))
+	format, _, err := audio.ReadWAV(bytes.NewReader(wav))
+	require.NoError(t, err)
+	assert.Equal(t, 2, format.Channels)
+
+	var numbers struct {
+		Numbers []map[string]any `json:"numbers"`
+	}
+	require.Equal(t, http.StatusOK, get(t, p.api+"/v1/numbers", &numbers))
+	assert.Len(t, numbers.Numbers, 1)
+}
+
+// With reconnection off, the caller resumes a detached session itself.
+func TestResumeAfterDisconnect(t *testing.T) {
+	p := startServer(t)
+	c := client.New(p.ws, token, client.WithReconnect(false))
+	s, err := c.Open(t.Context(), sipstage.SessionOptions{DetachTimeout: 5 * time.Second})
+	require.NoError(t, err)
+	events := record(s)
+	r, err := s.Reserve(t.Context(), sipstage.ReserveRequest{})
+	require.NoError(t, err)
+	events.waitFor(t, sipstage.KindNumberReserved)
+	seen := events.last()
+
+	// Drop the connection without closing the session.
+	client.DropConnection(s)
+	<-s.Done()
+
+	// The number keeps routing while detached; the call shows up after resume.
+	caller := siptest.NewCaller(t)
+	go func() { _, _ = caller.Invite(context.Background(), p.srv.SIP.Addr(sipstage.TransportUDP), r.Number) }()
+	require.Eventually(t, func() bool { return p.srv.Engine.Stats().CallsActive == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	resumed, err := c.Resume(t.Context(), s.ID(), seen)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resumed.Close() })
+	again := record(resumed)
+	incoming := again.waitFor(t, sipstage.KindCallIncoming)
+	assert.Greater(t, incoming.Header().Seq, seen)
+	_, ok := resumed.Call(incoming.Header().CallID)
+	assert.True(t, ok)
+}
+
+// With reconnection on (the default), a dropped connection does not end
+// the session: the client resumes it, and events and commands go on.
+func TestReconnectsAfterADroppedConnection(t *testing.T) {
+	p := startServer(t)
+	s, err := client.New(p.ws, token).Open(t.Context(), sipstage.SessionOptions{DetachTimeout: 5 * time.Second})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	events := record(s)
+	r, err := s.Reserve(t.Context(), sipstage.ReserveRequest{})
+	require.NoError(t, err)
+	events.waitFor(t, sipstage.KindNumberReserved)
+
+	client.DropConnection(s)
+	// While detached, a call comes in; its event reaches the same session.
+	caller := siptest.NewCaller(t)
+	go func() { _, _ = caller.Invite(context.Background(), p.srv.SIP.Addr(sipstage.TransportUDP), r.Number) }()
+	incoming := events.waitFor(t, sipstage.KindCallIncoming)
+	select {
+	case <-s.Done():
+		t.Fatal("the session ended with its connection")
+	default:
+	}
+	require.Eventually(t, func() bool {
+		_, err := s.Reserve(t.Context(), sipstage.ReserveRequest{})
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond, "commands work again once resumed")
+	call, ok := s.Call(incoming.Header().CallID)
+	require.True(t, ok)
+	require.NoError(t, call.Reject(t.Context(), 486, "Busy Here"))
+	events.waitFor(t, sipstage.KindCallEnded)
+}
+
+func TestDetachedSessionCloses(t *testing.T) {
+	p := startServer(t)
+	s, err := client.New(p.ws, token).Open(t.Context(), sipstage.SessionOptions{})
+	require.NoError(t, err)
+	id := s.ID()
+	client.DropConnection(s)
+	require.Eventually(t, func() bool {
+		_, ok := p.srv.Engine.Session(id)
+		return !ok
+	}, 5*time.Second, 10*time.Millisecond, "without DetachTimeout the session ends with its connection")
+}
+
+func TestUnauthorized(t *testing.T) {
+	p := startServer(t)
+	_, err := client.New(p.ws, "wrong-token-0123456789").Open(t.Context(), sipstage.SessionOptions{})
+	require.ErrorIs(t, err, sipstage.ErrUnauthorized)
+
+	resp, err := httpClient.Get(p.api + "/v1/calls")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+}
+
+func TestCommandErrorsCarryCodes(t *testing.T) {
+	p := startServer(t)
+	s, err := client.New(p.ws, token).Open(t.Context(), sipstage.SessionOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	assert.ErrorIs(t, s.Release(t.Context(), "90000000000"), sipstage.ErrNotFound)
+	_, err = s.Reserve(t.Context(), sipstage.ReserveRequest{TTL: -time.Second})
+	assert.ErrorIs(t, err, sipstage.ErrInvalidArgument)
+}
+
+func TestAdminEndpoints(t *testing.T) {
+	p := startServer(t)
+	resp, err := httpClient.Get(p.admin + "/readyz")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	resp, err = httpClient.Get(p.admin + "/metrics")
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	assert.Contains(t, string(body), `sipstage_sessions_active{region="test"} 0`)
+	assert.Contains(t, string(body), `sipstage_calls_ended_total{region="test",cause="remote_hangup"} 0`)
+}
+
+func TestAssetUploadAndPlay(t *testing.T) {
+	p := startServer(t)
+	path := filepath.Join(t.TempDir(), "beep.wav")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	w, err := audio.NewWAVWriter(f, audio.WAVFormat{Rate: audio.Rate8k, Channels: 1})
+	require.NoError(t, err)
+	require.NoError(t, w.Write(audio.Tone(1000, 100*time.Millisecond, audio.Rate8k, 8000)))
+	require.NoError(t, w.Close())
+	require.NoError(t, f.Close())
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, p.api+"/v1/assets?name=beep.wav", bytes.NewReader(raw))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := httpClient.Do(req)
+	require.NoError(t, err)
+	var asset struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&asset))
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+
+	caller := siptest.NewCaller(t) // before the session, so it is cleaned up after it
+	s, err := client.New(p.ws, token).Open(t.Context(), sipstage.SessionOptions{Audio: sipstage.AudioNone})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	events := record(s)
+	r, err := s.Reserve(t.Context(), sipstage.ReserveRequest{})
+	require.NoError(t, err)
+	go func() { _, _ = caller.Invite(context.Background(), p.srv.SIP.Addr(sipstage.TransportUDP), r.Number) }()
+	incoming := events.waitFor(t, sipstage.KindCallIncoming)
+	call, _ := s.Call(incoming.Header().CallID)
+	require.NoError(t, call.Answer(t.Context()))
+	require.NoError(t, call.Play(t.Context(), sipstage.PlayRequest{AssetID: asset.ID}))
+	done := events.waitFor(t, sipstage.KindMediaPlayDone).(*sipstage.MediaPlayDone)
+	assert.Equal(t, asset.ID, done.AssetID)
+	assert.ErrorIs(t, call.Play(t.Context(), sipstage.PlayRequest{AssetID: "a_missing"}), sipstage.ErrNotFound)
+}
+
+func TestRemoteDial(t *testing.T) {
+	p := startServer(t)
+	c := client.New(p.ws, token)
+	callee, err := c.Open(t.Context(), sipstage.SessionOptions{Audio: sipstage.AudioNone})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = callee.Close() })
+	calleeEvents := record(callee)
+	r, err := callee.Reserve(t.Context(), sipstage.ReserveRequest{})
+	require.NoError(t, err)
+
+	caller, err := c.Open(t.Context(), sipstage.SessionOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = caller.Close() })
+	callerEvents := record(caller)
+
+	_, err = caller.Dial(t.Context(), sipstage.DialRequest{Target: "sip:x@203.0.113.9:5060"})
+	require.ErrorIs(t, err, sipstage.ErrDialForbidden)
+
+	out, err := caller.Dial(t.Context(), sipstage.DialRequest{Target: "sip:" + r.Number + "@" + p.srv.SIP.Addr(sipstage.TransportUDP).String()})
+	require.NoError(t, err)
+	assert.Equal(t, sipstage.DirectionOutbound, out.Info().Direction)
+
+	incoming := calleeEvents.waitFor(t, sipstage.KindCallIncoming)
+	in, _ := callee.Call(incoming.Header().CallID)
+	require.NoError(t, in.Answer(t.Context()))
+	callerEvents.waitFor(t, sipstage.KindCallAnswered)
+	require.Eventually(t, func() bool { return out.State() == sipstage.StateAnswered }, 2*time.Second, 5*time.Millisecond)
+
+	tone := audio.EncodePCM16LE(nil, audio.Tone(440, 200*time.Millisecond, audio.Rate8k, 8000))
+	require.NoError(t, out.SendAudio(t.Context(), sipstage.AudioFrame{Format: sipstage.AudioPCM8k, Data: tone}))
+	f := <-out.Audio()
+	assert.Equal(t, sipstage.AudioPCM8k, f.Format)
+
+	require.NoError(t, out.Hangup(t.Context()))
+	<-out.Done()
+	ended := callerEvents.waitFor(t, sipstage.KindCallEnded).(*sipstage.CallEnded)
+	assert.Equal(t, sipstage.CauseLocalHangup, ended.Cause)
+	assert.Equal(t, sipstage.CauseRemoteHangup, calleeEvents.waitFor(t, sipstage.KindCallEnded).(*sipstage.CallEnded).Cause)
+}

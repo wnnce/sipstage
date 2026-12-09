@@ -1,0 +1,59 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - copyloopvar
+    - depguard
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - noctx
+    - nolintlint
+    - revive
+    - unconvert
+    - unparam
+  settings:
+    revive:
+      rules:
+        - name: exported
+          arguments: [disableStutteringCheck]
+    depguard:
+      # CONTRIBUTING.md: platform code never depends on business programs, and
+      # business programs (every cmd except sipd) use only pkg/.
+      rules:
+        platform:
+          files:
+            - "**/internal/**"
+            - "**/pkg/**"
+            - "!**/cmd/**" # cmd/<program>/internal belongs to that program
+          deny:
+            - pkg: github.com/wnnce/sipstage/cmd
+              desc: platform code must not depend on business programs
+        business:
+          files:
+            - "**/cmd/**"
+            - "!**/cmd/sipd/**"
+          deny:
+            - pkg: github.com/wnnce/sipstage/internal
+              desc: business programs may only use pkg/
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [gosec, unparam, noctx]
+      - path: internal/siptest/
+        linters: [gosec]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/wnnce/sipstage

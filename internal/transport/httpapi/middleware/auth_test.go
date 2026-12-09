@@ -1,0 +1,31 @@
+package middleware
+
+import (
+	"log/slog"
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/wnnce/sipstage/internal/engine"
+	"github.com/wnnce/sipstage/internal/transport/httpapi/base"
+	"github.com/wnnce/sipstage/internal/transport/httpapi/internal/apitest"
+	"github.com/wnnce/sipstage/pkg/api"
+)
+
+func TestAuthenticator(t *testing.T) {
+	auth := NewAuthenticator(map[string]engine.Principal{"good-token": {Name: "probe"}}, slog.New(slog.DiscardHandler))
+	h := auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, _ := base.PrincipalFrom(r)
+		_, _ = w.Write([]byte(p.Name))
+	}))
+
+	for _, header := range [][]string{nil, {"Authorization", "Bearer bad-token"}, {"Authorization", "good-token"}} {
+		status, body := apitest.Do(t, h, http.MethodGet, "/", nil, header...)
+		assert.Equal(t, http.StatusUnauthorized, status, header)
+		assert.Equal(t, "unauthorized", apitest.Decode[api.Error](t, body).Code)
+	}
+	status, body := apitest.Do(t, h, http.MethodGet, "/", nil, "Authorization", "Bearer good-token")
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "probe", string(body), "the principal reaches the handler")
+}

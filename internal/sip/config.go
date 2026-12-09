@@ -1,0 +1,136 @@
+package sip
+
+import (
+	"cmp"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+
+	"github.com/wnnce/sipstage/pkg/sipstage"
+)
+
+// Config configures the SIP listeners.
+type Config struct {
+	// Transports lists the sockets SIP is received on, at most one per
+	// transport. Calls are placed over the transport named in the target
+	// URI, which must be listed here.
+	Transports []TransportConfig `yaml:"transports"`
+	// PublicIP is used in Via, Contact and From. Defaults to the listen IP.
+	PublicIP netip.Addr `yaml:"public_ip"`
+	// AllowedSources lists the networks SIP is accepted from. Requests from
+	// anywhere else are dropped without a response. Empty allows everyone,
+	// which is only sensible on a private network.
+	AllowedSources []netip.Prefix `yaml:"allowed_sources"`
+	// UserAgent is sent in User-Agent and Server headers.
+	UserAgent string `yaml:"user_agent"`
+}
+
+// TransportConfig is one SIP listener.
+type TransportConfig struct {
+	// Transport is udp, tcp or tls.
+	Transport string `yaml:"transport"`
+	// Listen is the local address, e.g. "0.0.0.0:5060".
+	Listen string `yaml:"listen"`
+	// SRTP is the media encryption policy for calls on this transport:
+	// off (default), optional or required.
+	SRTP sipstage.SRTPMode `yaml:"srtp"`
+
+	// The fields below apply to tls only.
+
+	// CertFile and KeyFile hold the server certificate (PEM).
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
+	// CAFile holds the roots that servers dialed over TLS are verified
+	// against (PEM). The system roots are used when empty.
+	CAFile string `yaml:"ca_file"`
+	// SkipVerify accepts any certificate when dialing over TLS. It is for
+	// testing against servers whose certificate does not match their address.
+	SkipVerify bool `yaml:"skip_verify"`
+}
+
+// DefaultConfig listens on UDP 5060.
+func DefaultConfig() Config {
+	return Config{
+		Transports: []TransportConfig{{Transport: sipstage.TransportUDP, Listen: "0.0.0.0:5060"}},
+		UserAgent:  "sipstage",
+	}
+}
+
+// Validate reports configuration errors.
+func (c Config) Validate() error {
+	if len(c.Transports) == 0 {
+		return errors.New("sip: at least one transport is required")
+	}
+	seen := make(map[string]bool)
+	for _, t := range c.Transports {
+		if err := t.validate(); err != nil {
+			return err
+		}
+		if seen[t.Transport] {
+			return fmt.Errorf("sip: transport %s is listed twice", t.Transport)
+		}
+		seen[t.Transport] = true
+		if ap, _ := netip.ParseAddrPort(t.Listen); ap.Addr().IsUnspecified() && !c.PublicIP.IsValid() {
+			return fmt.Errorf("sip: public_ip is required when %s listens on %s", t.Transport, t.Listen)
+		}
+	}
+	return nil
+}
+
+// SRTPModes returns the SRTP mode of each listed transport.
+func (c Config) SRTPModes() map[string]sipstage.SRTPMode {
+	modes := make(map[string]sipstage.SRTPMode, len(c.Transports))
+	for _, t := range c.Transports {
+		modes[t.Transport] = cmp.Or(t.SRTP, sipstage.SRTPOff)
+	}
+	return modes
+}
+
+func (t TransportConfig) validate() error {
+	if _, ok := listeners[t.Transport]; !ok {
+		return fmt.Errorf("sip: transport %q must be udp, tcp or tls", t.Transport)
+	}
+	if _, err := netip.ParseAddrPort(t.Listen); err != nil {
+		return fmt.Errorf("sip: %s listen %q must be ip:port: %w", t.Transport, t.Listen, err)
+	}
+	if !t.SRTP.Valid() {
+		return fmt.Errorf("sip: %s srtp %q must be off, optional or required", t.Transport, t.SRTP)
+	}
+	isTLS := t.Transport == sipstage.TransportTLS
+	switch {
+	case isTLS && (t.CertFile == "" || t.KeyFile == ""):
+		return errors.New("sip: tls needs cert_file and key_file")
+	case !isTLS && (t.CertFile != "" || t.KeyFile != "" || t.CAFile != "" || t.SkipVerify):
+		return fmt.Errorf("sip: certificate settings apply to tls only, not %s", t.Transport)
+	}
+	return nil
+}
+
+// serverTLS loads the certificate presented to TLS clients.
+func (t TransportConfig) serverTLS() (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(t.CertFile, t.KeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("sip: load tls certificate: %w", err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil
+}
+
+// clientTLS is used when dialing TLS servers.
+func (t TransportConfig) clientTLS() (*tls.Config, error) {
+	conf := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: t.SkipVerify} //nolint:gosec // G402: opt-in for testing, logged at startup
+	if t.CAFile == "" {
+		return conf, nil
+	}
+	pem, err := os.ReadFile(t.CAFile)
+	if err != nil {
+		return nil, fmt.Errorf("sip: read ca_file: %w", err)
+	}
+	conf.RootCAs = x509.NewCertPool()
+	if !conf.RootCAs.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("sip: ca_file %s has no certificates", t.CAFile)
+	}
+	return conf, nil
+}
