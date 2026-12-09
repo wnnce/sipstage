@@ -81,7 +81,7 @@ func (c CallsConfig) Validate() error {
 // Principal is the authenticated owner of a session.
 type Principal struct {
 	Name string
-	// Numbers lists the patterns the owner may reserve ("*", "9*", "031186778285").
+	// Numbers lists the patterns the owner may reserve ("*", "9*", "5550100").
 	Numbers []string
 	// DialTargets lists the hosts the owner may call ("*", "198.51.100.187", "10.*").
 	DialTargets []string

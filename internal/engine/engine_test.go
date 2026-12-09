@@ -27,7 +27,7 @@ func onlyCall(t *testing.T, s *Session) *Call {
 func TestReserveRandomAndSpecific(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e, _ := testEngine(t, nil)
-		s, err := e.Open(t.Context(), Principal{Name: "p", Numbers: []string{"9*", "031186778285"}}, sipstage.SessionOptions{})
+		s, err := e.Open(t.Context(), Principal{Name: "p", Numbers: []string{"9*", "5550100"}}, sipstage.SessionOptions{})
 		require.NoError(t, err)
 
 		r, err := s.Reserve(t.Context(), sipstage.ReserveRequest{})
@@ -35,10 +35,10 @@ func TestReserveRandomAndSpecific(t *testing.T) {
 		assert.Regexp(t, regexp.MustCompile(`^9\d{10}$`), r.Number)
 		assert.Equal(t, time.Now().Add(2*time.Minute), r.ExpiresAt)
 
-		_, err = s.Reserve(t.Context(), sipstage.ReserveRequest{Number: "031186778285", TTL: time.Hour})
+		_, err = s.Reserve(t.Context(), sipstage.ReserveRequest{Number: "5550100", TTL: time.Hour})
 		require.NoError(t, err)
 
-		_, err = s.Reserve(t.Context(), sipstage.ReserveRequest{Number: "031186778285"})
+		_, err = s.Reserve(t.Context(), sipstage.ReserveRequest{Number: "5550100"})
 		assert.ErrorIs(t, err, sipstage.ErrNumberInUse)
 		_, err = s.Reserve(t.Context(), sipstage.ReserveRequest{Number: "8001"})
 		assert.ErrorIs(t, err, sipstage.ErrNumberForbidden)
@@ -382,6 +382,6 @@ func TestMatchNumber(t *testing.T) {
 	assert.True(t, matchNumber("*", "123"))
 	assert.True(t, matchNumber("9*", "9123"))
 	assert.False(t, matchNumber("9*", "8123"))
-	assert.True(t, matchNumber("031186778285", "031186778285"))
-	assert.False(t, matchNumber("0311", "031186778285"))
+	assert.True(t, matchNumber("5550100", "5550100"))
+	assert.False(t, matchNumber("555", "5550100"))
 }

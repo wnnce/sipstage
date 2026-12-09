@@ -169,7 +169,7 @@ func TestDialChecks(t *testing.T) {
 		require.NoError(t, err)
 		_, err = limited.Dial(t.Context(), sipstage.DialRequest{Target: "sip:x@203.0.113.9:5060"})
 		assert.ErrorIs(t, err, sipstage.ErrDialForbidden)
-		_, err = limited.Dial(t.Context(), sipstage.DialRequest{Target: "echo-test@1.2.3.4"})
+		_, err = limited.Dial(t.Context(), sipstage.DialRequest{Target: "echo-test@192.0.2.4"})
 		assert.ErrorIs(t, err, sipstage.ErrInvalidArgument, "the dialer's parse error")
 
 		s, _ := openDialSession(t, e)

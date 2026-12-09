@@ -18,7 +18,7 @@ import (
 )
 
 func TestRawCallID(t *testing.T) {
-	msg := "INVITE sip:9001@1.2.3.4 SIP/2.0\r\nVia: SIP/2.0/UDP x\r\nCall-ID: abc-123@host\r\nCSeq: 1 INVITE\r\n\r\nv=0\r\n"
+	msg := "INVITE sip:9001@192.0.2.4 SIP/2.0\r\nVia: SIP/2.0/UDP x\r\nCall-ID: abc-123@host\r\nCSeq: 1 INVITE\r\n\r\nv=0\r\n"
 	assert.Equal(t, "abc-123@host", rawCallID([]byte(msg)))
 	assert.Equal(t, "short", rawCallID([]byte("BYE sip:x SIP/2.0\r\ni: short\r\n\r\n")), "compact form")
 	assert.Empty(t, rawCallID([]byte("SIP/2.0 200 OK\r\n\r\nCall-ID: in-body\r\n")), "only headers count")
@@ -188,7 +188,7 @@ func TestTarget(t *testing.T) {
 		assert.Equal(t, want, got, uri)
 	}
 	for _, bad := range []string{
-		"tel:+8610", "echo-test@1.2.3.4", "sip:@10.0.0.1", "sip:100", "sip:100@10.0.0.1;transport=sctp",
+		"tel:+8610", "echo-test@192.0.2.4", "sip:@10.0.0.1", "sip:100", "sip:100@10.0.0.1;transport=sctp",
 		"sips:100@10.0.0.1;transport=udp",
 	} {
 		_, err := s.Target(bad)

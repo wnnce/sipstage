@@ -141,7 +141,7 @@ func TestRemoteProbeFlow(t *testing.T) {
 
 	r, err := s.Reserve(t.Context(), sipstage.ReserveRequest{})
 	require.NoError(t, err)
-	_, err = s.Reserve(t.Context(), sipstage.ReserveRequest{Number: "031186778285"})
+	_, err = s.Reserve(t.Context(), sipstage.ReserveRequest{Number: "5550100"})
 	require.ErrorIs(t, err, sipstage.ErrNumberForbidden, "the token allows only 9*")
 
 	caller := siptest.NewCaller(t)
