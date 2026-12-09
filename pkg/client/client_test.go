@@ -158,6 +158,7 @@ func TestRemoteProbeFlow(t *testing.T) {
 	incoming := events.waitFor(t, sipstage.KindCallIncoming).(*sipstage.CallIncoming)
 	call, ok := s.Call(incoming.CallID)
 	require.True(t, ok)
+	assert.Equal(t, incoming.CallID, call.ID())
 	assert.Equal(t, r.Number, call.Info().Number)
 	require.NoError(t, call.Ring(t.Context()))
 	require.NoError(t, call.EarlyMedia(t.Context()))
@@ -210,6 +211,7 @@ func TestRemoteProbeFlow(t *testing.T) {
 	assert.Equal(t, "4", dtmf.Digit)
 	assert.Equal(t, 100*time.Millisecond, dtmf.Duration)
 
+	require.NoError(t, call.ClearAudio(t.Context()))
 	require.NoError(t, call.StopRecording(t.Context()))
 	rec := events.waitFor(t, sipstage.KindRecordingReady).(*sipstage.RecordingReady)
 	require.NoError(t, call.Hangup(t.Context()))
@@ -309,6 +311,32 @@ func TestReconnectsAfterADroppedConnection(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, call.Reject(t.Context(), 486, "Busy Here"))
 	events.waitFor(t, sipstage.KindCallEnded)
+}
+
+// A session the platform has ended cannot be resumed: the client stops
+// trying at once instead of waiting out the detach timeout.
+func TestReconnectGivesUpOnAnEndedSession(t *testing.T) {
+	p := startServer(t)
+	c := client.New(p.ws, token, client.WithLogger(slog.New(slog.DiscardHandler)))
+	s, err := c.Open(t.Context(), sipstage.SessionOptions{DetachTimeout: time.Minute})
+	require.NoError(t, err)
+
+	platformSide, ok := p.srv.Engine.Session(s.ID())
+	require.True(t, ok)
+	require.NoError(t, platformSide.Close())
+	select {
+	case <-s.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client kept resuming a session that no longer exists")
+	}
+	_, err = s.Reserve(t.Context(), sipstage.ReserveRequest{})
+	assert.Error(t, err)
+}
+
+func TestResumeUnknownSession(t *testing.T) {
+	p := startServer(t)
+	_, err := client.New(p.ws, token).Resume(t.Context(), "s_missing", 0)
+	assert.ErrorIs(t, err, sipstage.ErrNotFound)
 }
 
 func TestDetachedSessionCloses(t *testing.T) {
