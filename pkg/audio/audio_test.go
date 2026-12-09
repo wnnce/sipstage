@@ -127,3 +127,37 @@ func TestTone(t *testing.T) {
 	require.Len(t, tone, Rate8k)
 	assert.InDelta(t, 20*math.Log10(1000/math.Sqrt2/32768), DBFS(tone), 0.1)
 }
+
+// Speaking changes only when an edge is reported: after MinSpeech of speech
+// and MinSilence of silence, not on the first frame of either.
+func TestSpeakingFollowsEdges(t *testing.T) {
+	d := NewSpeechDetector(DefaultSpeechConfig())
+	silence, speech := make([]int16, FrameSamples8k), sine(3000)
+	at := time.Duration(0)
+	step := func(frame []int16) bool {
+		_, edge := d.Feed(frame, at, FrameDuration)
+		at += FrameDuration
+		return edge
+	}
+	// untilEdge feeds frame until an edge, at most one second of it.
+	untilEdge := func(frame []int16) {
+		for range 50 {
+			if step(frame) {
+				return
+			}
+		}
+		t.Fatal("no edge within one second")
+	}
+
+	assert.False(t, d.Speaking())
+	assert.False(t, step(speech))
+	assert.False(t, d.Speaking(), "one frame is shorter than MinSpeech")
+	untilEdge(speech)
+	assert.True(t, d.Speaking())
+	assert.Equal(t, DefaultSpeechConfig().MinSpeech, at)
+
+	assert.False(t, step(silence))
+	assert.True(t, d.Speaking(), "one frame is shorter than MinSilence")
+	untilEdge(silence)
+	assert.False(t, d.Speaking())
+}
