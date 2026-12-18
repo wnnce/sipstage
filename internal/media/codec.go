@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/emiago/diago/media"
 
@@ -35,17 +36,19 @@ type codecSpec struct {
 	samplesPerByte int
 	// passthrough is the downlink format of an undecoded payload, if any.
 	passthrough sipstage.AudioFormat
-	newCodec    func() codec
+	// stateless is true when encoding silence always produces the same payload.
+	stateless bool
+	newCodec  func() codec
 }
 
 var codecSpecs = []codecSpec{
 	{
 		name: sipstage.CodecPCMA, sdp: media.CodecAudioAlaw, rate: audio.Rate8k, samplesPerByte: 1,
-		passthrough: sipstage.AudioPCMA, newCodec: func() codec { return g711{dec: &alawDecode, enc: &alawEncode} },
+		passthrough: sipstage.AudioPCMA, stateless: true, newCodec: func() codec { return alawCodec },
 	},
 	{
 		name: sipstage.CodecPCMU, sdp: media.CodecAudioUlaw, rate: audio.Rate8k, samplesPerByte: 1,
-		passthrough: sipstage.AudioPCMU, newCodec: func() codec { return g711{dec: &ulawDecode, enc: &ulawEncode} },
+		passthrough: sipstage.AudioPCMU, stateless: true, newCodec: func() codec { return ulawCodec },
 	},
 	{
 		// The RTP clock of G.722 is 8000 Hz although the audio is 16 kHz (RFC 3551 4.5.2).
@@ -112,44 +115,68 @@ func decodeFrame(c codec, spec codecSpec, payload []byte) *buf.Buffer[int16] {
 	return b
 }
 
+// txResampler decodes uplink frames to the call's sample rate, keeping
+// half-band FIR state across consecutive frames and fusing PCM16LE decoding
+// with resampling to avoid intermediate pooled buffers.
+type txResampler struct {
+	mu   sync.Mutex
+	up   audio.Upsampler2x
+	down audio.Downsampler2x
+}
+
+func (r *txResampler) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.up.Reset()
+	r.down.Reset()
+}
+
 // toSamples decodes an uplink frame into samples at rate, in a pooled buffer.
-func toSamples(f sipstage.AudioFrame, rate int) (*buf.Buffer[int16], error) {
-	var b *buf.Buffer[int16]
-	from := audio.Rate8k
+func (r *txResampler) toSamples(f sipstage.AudioFrame, rate int) (*buf.Buffer[int16], error) {
 	switch f.Format {
 	case sipstage.AudioPCM8k:
-		b = pcmSamples(f.Data)
+		switch rate {
+		case audio.Rate8k:
+			return pcmSamples(f.Data), nil
+		case audio.Rate16k:
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			b := buf.Get[int16]((len(f.Data) / 2) * 2)
+			b.Resize(len(r.up.ProcessFromPCM16LE(b.Data()[:0], f.Data)))
+			return b, nil
+		}
 	case sipstage.AudioPCM16k:
-		b, from = pcmSamples(f.Data), audio.Rate16k
-	case sipstage.AudioPCMU, sipstage.AudioPCMA:
-		spec, _ := lookupCodec(string(f.Format))
-		b = decodeFrame(spec.newCodec(), spec, f.Data)
+		switch rate {
+		case audio.Rate16k:
+			return pcmSamples(f.Data), nil
+		case audio.Rate8k:
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			b := buf.Get[int16](len(f.Data) / 4)
+			b.Resize(len(r.down.ProcessFromPCM16LE(b.Data()[:0], f.Data)))
+			return b, nil
+		}
+	case sipstage.AudioPCMA, sipstage.AudioPCMU:
+		c, spec := alawCodec, codecSpecs[0]
+		if f.Format == sipstage.AudioPCMU {
+			c, spec = ulawCodec, codecSpecs[1]
+		}
+		b := decodeFrame(c, spec, f.Data)
+		switch rate {
+		case audio.Rate8k:
+			return b, nil
+		case audio.Rate16k:
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			out := buf.Get[int16](2 * b.Len())
+			out.Resize(len(r.up.Process(out.Data()[:0], b.Data())))
+			b.Release()
+			return out, nil
+		}
 	default:
 		return nil, fmt.Errorf("media: uplink format %q: %w", f.Format, sipstage.ErrInvalidArgument)
 	}
-	if from == rate {
-		return b, nil
-	}
-	out := resampled(b.Data(), from, rate)
-	b.Release()
-	return out, nil
-}
-
-// resampled converts samples between 8 and 16 kHz into a pooled buffer.
-func resampled(samples []int16, from, to int) *buf.Buffer[int16] {
-	switch {
-	case from == to:
-		return buf.Copy(samples)
-	case from == 2*to:
-		b := buf.Get[int16](len(samples) / 2)
-		b.Resize(len(audio.Downsample2x(b.Data()[:0], samples)))
-		return b
-	case 2*from == to:
-		b := buf.Get[int16](2 * len(samples))
-		b.Resize(len(audio.Upsample2x(b.Data()[:0], samples)))
-		return b
-	}
-	panic(fmt.Sprintf("media: no resampling from %d to %d Hz", from, to))
+	panic(fmt.Sprintf("media: no resampling from %q to %d Hz", f.Format, rate))
 }
 
 // clipAt returns a clip's samples at rate. Clips are not pooled.

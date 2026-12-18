@@ -287,13 +287,15 @@ func TestUplinkFormats(t *testing.T) {
 		sipstage.AudioPCMA:   pcma().encode(nil, tone),
 	}
 	for format, data := range cases {
-		samples, err := toSamples(sipstage.AudioFrame{Format: format, Data: data}, audio.Rate8k)
+		var r txResampler
+		samples, err := r.toSamples(sipstage.AudioFrame{Format: format, Data: data}, audio.Rate8k)
 		require.NoError(t, err, format)
 		assert.Equal(t, audio.FrameSamples8k, samples.Len(), format)
 		assert.InDelta(t, audio.DBFS(tone), audio.DBFS(samples.Data()), 0.5, format)
 		samples.Release()
 	}
-	_, err := toSamples(sipstage.AudioFrame{Format: "opus"}, audio.Rate8k)
+	var r txResampler
+	_, err := r.toSamples(sipstage.AudioFrame{Format: "opus"}, audio.Rate8k)
 	assert.ErrorIs(t, err, sipstage.ErrInvalidArgument)
 }
 
@@ -377,12 +379,19 @@ func (p pcmaCodec) decode(payload []byte) *buf.Buffer[int16] {
 	return buf.Copy(p.codec.decode(nil, payload))
 }
 
-// The tables give what diago's codecs give.
+// The tables give what diago's codecs give for every possible 8-bit code and
+// every possible 16-bit PCM sample.
 func TestG711TablesMatchDiago(t *testing.T) {
 	payload := make([]byte, 256)
 	for i := range payload {
 		payload[i] = byte(i)
 	}
+	allSamples := make([]int16, 1<<16)
+	for i := range allSamples {
+		allSamples[i] = int16(i)
+	}
+	allPCM := audio.EncodePCM16LE(nil, allSamples)
+
 	for _, name := range []string{sipstage.CodecPCMA, sipstage.CodecPCMU} {
 		spec, _ := lookupCodec(name)
 		g := spec.newCodec()
@@ -395,13 +404,13 @@ func TestG711TablesMatchDiago(t *testing.T) {
 		got := g.decode(nil, payload)
 		assert.Equal(t, audio.DecodePCM16LE(nil, want), got, spec.name)
 
-		wantEnc := make([]byte, 256)
+		wantEnc := make([]byte, len(allSamples))
 		if spec.name == sipstage.CodecPCMU {
-			_, _ = diagoaudio.EncodeUlawTo(wantEnc, want)
+			_, _ = diagoaudio.EncodeUlawTo(wantEnc, allPCM)
 		} else {
-			_, _ = diagoaudio.EncodeAlawTo(wantEnc, want)
+			_, _ = diagoaudio.EncodeAlawTo(wantEnc, allPCM)
 		}
-		assert.Equal(t, wantEnc, g.encode(nil, got), spec.name)
+		assert.Equal(t, wantEnc, g.encode(nil, allSamples), spec.name)
 	}
 }
 
@@ -429,7 +438,8 @@ func TestSampleRateConversion(t *testing.T) {
 	assert.Len(t, clipAt(port.Clip{Samples: tone8k, Rate: audio.Rate8k}, audio.Rate16k), len(tone16k))
 	assert.Equal(t, tone8k, clipAt(port.Clip{Samples: tone8k, Rate: audio.Rate8k}, audio.Rate8k), "same rate is not copied")
 
-	b, err := toSamples(sipstage.AudioFrame{Format: sipstage.AudioPCM8k, Data: audio.EncodePCM16LE(nil, tone8k)}, audio.Rate16k)
+	var r txResampler
+	b, err := r.toSamples(sipstage.AudioFrame{Format: sipstage.AudioPCM8k, Data: audio.EncodePCM16LE(nil, tone8k)}, audio.Rate16k)
 	require.NoError(t, err)
 	assert.Equal(t, len(tone16k), b.Len())
 	b.Release()

@@ -57,10 +57,11 @@ type Session struct {
 	localSDP  []byte
 	remoteSDP []byte
 
-	started   atomic.Bool
-	queue     txQueue
-	speechCfg atomic.Pointer[audio.SpeechConfig]
-	rec       atomic.Pointer[recorder]
+	started    atomic.Bool
+	queue      txQueue
+	txResample txResampler
+	speechCfg  atomic.Pointer[audio.SpeechConfig]
+	rec        atomic.Pointer[recorder]
 
 	// ssrc identifies our stream; cname names us in RTCP.
 	ssrc  uint32
@@ -238,7 +239,7 @@ func (s *Session) Send(f sipstage.AudioFrame) error {
 	if !s.negotiated() {
 		return fmt.Errorf("media: send before negotiation: %w", sipstage.ErrInvalidState)
 	}
-	samples, err := toSamples(f, s.spec.rate)
+	samples, err := s.txResample.toSamples(f, s.spec.rate)
 	if err != nil {
 		return err
 	}
@@ -250,7 +251,10 @@ func (s *Session) Send(f sipstage.AudioFrame) error {
 func (s *Session) Mark(name string) { s.queue.pushMark(name) }
 
 // Clear implements port.Media.
-func (s *Session) Clear() { s.queue.clear() }
+func (s *Session) Clear() {
+	s.queue.clear()
+	s.txResample.reset()
+}
 
 // Play implements port.Media.
 func (s *Session) Play(assetID string, clip port.Clip, loop bool) {
@@ -364,6 +368,9 @@ type rxState struct {
 	detector    *audio.SpeechDetector
 	detectorCfg *audio.SpeechConfig
 
+	up   audio.Upsampler2x
+	down audio.Downsampler2x
+
 	dtmf dtmfRx
 }
 
@@ -422,12 +429,26 @@ func (s *Session) receive(rx *rxState, pkt *rtp.Packet, now time.Time) {
 		flags |= sipstage.FlagMarker
 	}
 
-	samples := decodeFrame(s.rx, s.spec, pkt.Payload)
-	s.detectSpeech(rx, samples.Data(), at)
-	if r := s.rec.Load(); r != nil {
-		r.received(samples.Retain())
+	speechCfg := s.speechCfg.Load()
+	rec := s.rec.Load()
+	needPCM := s.opts.OnFrame != nil && (s.opts.Downlink == sipstage.AudioPCM8k || s.opts.Downlink == sipstage.AudioPCM16k)
+	if speechCfg == nil && rec == nil && !needPCM {
+		rx.detector, rx.detectorCfg = nil, nil
+		if s.opts.OnFrame != nil && s.opts.Downlink == sipstage.AudioG711 && s.spec.passthrough != "" {
+			f := sipstage.AudioFrame{
+				Format: s.spec.passthrough, At: at, RTPTimestamp: pkt.Timestamp, Seq: pkt.SequenceNumber, Flags: flags,
+			}
+			s.opts.OnFrame(f.WithBuffer(buf.Copy(pkt.Payload)))
+		}
+		return
 	}
-	s.deliver(samples.Data(), pkt, at, flags)
+
+	samples := decodeFrame(s.rx, s.spec, pkt.Payload)
+	s.detectSpeech(rx, speechCfg, samples.Data(), at)
+	if rec != nil {
+		rec.received(samples.Retain())
+	}
+	s.deliver(rx, samples.Data(), pkt, at, flags)
 	samples.Release()
 }
 
@@ -467,8 +488,7 @@ func (s *Session) updateJitter(rx *rxState, now time.Time, ts uint32) {
 	rx.transit, rx.haveTransit = transit, true
 }
 
-func (s *Session) detectSpeech(rx *rxState, samples []int16, at time.Duration) {
-	cfg := s.speechCfg.Load()
+func (s *Session) detectSpeech(rx *rxState, cfg *audio.SpeechConfig, samples []int16, at time.Duration) {
 	if cfg == nil {
 		rx.detector, rx.detectorCfg = nil, nil
 		return
@@ -488,7 +508,7 @@ func (s *Session) detectSpeech(rx *rxState, samples []int16, at time.Duration) {
 }
 
 // deliver converts a received frame to the downlink format.
-func (s *Session) deliver(samples []int16, pkt *rtp.Packet, at time.Duration, flags sipstage.FrameFlags) {
+func (s *Session) deliver(rx *rxState, samples []int16, pkt *rtp.Packet, at time.Duration, flags sipstage.FrameFlags) {
 	if s.opts.OnFrame == nil {
 		return
 	}
@@ -496,9 +516,9 @@ func (s *Session) deliver(samples []int16, pkt *rtp.Packet, at time.Duration, fl
 	var data *buf.Buffer[byte]
 	switch s.opts.Downlink {
 	case sipstage.AudioPCM8k:
-		f.Format, data = sipstage.AudioPCM8k, s.pcmAt(samples, audio.Rate8k)
+		f.Format, data = sipstage.AudioPCM8k, s.pcmAt(rx, samples, audio.Rate8k)
 	case sipstage.AudioPCM16k:
-		f.Format, data = sipstage.AudioPCM16k, s.pcmAt(samples, audio.Rate16k)
+		f.Format, data = sipstage.AudioPCM16k, s.pcmAt(rx, samples, audio.Rate16k)
 	case sipstage.AudioG711:
 		if s.spec.passthrough == "" {
 			return // sessions with pass-through negotiate only G.711
@@ -510,14 +530,22 @@ func (s *Session) deliver(samples []int16, pkt *rtp.Packet, at time.Duration, fl
 	s.opts.OnFrame(f.WithBuffer(data)) // the consumer releases it
 }
 
-// pcmAt encodes received samples as PCM16 at rate in a pooled buffer.
-func (s *Session) pcmAt(samples []int16, rate int) *buf.Buffer[byte] {
-	if rate == s.spec.rate {
+// pcmAt encodes received samples as PCM16 at rate in a pooled buffer, fusing
+// stateful half-band FIR resampling with PCM16LE encoding when rates differ.
+func (s *Session) pcmAt(rx *rxState, samples []int16, rate int) *buf.Buffer[byte] {
+	switch {
+	case rate == s.spec.rate:
 		return pcmBytes(samples)
+	case 2*s.spec.rate == rate:
+		b := buf.Get[byte](4 * len(samples))
+		b.Resize(len(rx.up.ProcessPCM16LE(b.Data()[:0], samples)))
+		return b
+	case s.spec.rate == 2*rate:
+		b := buf.Get[byte](len(samples))
+		b.Resize(len(rx.down.ProcessPCM16LE(b.Data()[:0], samples)))
+		return b
 	}
-	b := resampled(samples, s.spec.rate, rate)
-	defer b.Release()
-	return pcmBytes(b.Data())
+	panic(fmt.Sprintf("media: no resampling from %d to %d Hz", s.spec.rate, rate))
 }
 
 // pcmBytes encodes samples as little-endian PCM16 in a pooled buffer.
@@ -543,6 +571,11 @@ func (s *Session) sendLoop() {
 		SSRC:           s.ssrc,
 	}}
 	silence := make([]int16, s.spec.frameSamples())
+	var silencePayload []byte
+	if s.spec.stateless {
+		silencePayload = s.tx.encode(nil, silence)
+	}
+	payloadBuf := make([]byte, 0, len(silence)/s.spec.samplesPerByte)
 	slot := make([]int16, s.spec.frameSamples()) // reused for every packet
 	start := time.Now()
 	next, lastStats := start, start
@@ -559,7 +592,7 @@ func (s *Session) sendLoop() {
 		case <-timer.C:
 		}
 		now := time.Now()
-		s.sendSlot(out, slot, silence)
+		payloadBuf = s.sendSlot(out, slot, silence, silencePayload, payloadBuf)
 		timedOut = s.checkTimeout(now, start, timedOut)
 		if now.Sub(lastStats) >= s.opts.StatsInterval {
 			s.emit(&sipstage.MediaStats{EventHeader: sipstage.EventHeader{At: s.since(now)}, RTPStats: s.Stats()})
@@ -579,7 +612,7 @@ func (s *Session) sendLoop() {
 	}
 }
 
-func (s *Session) sendSlot(out *rtp.Packet, slot, silence []int16) {
+func (s *Session) sendSlot(out *rtp.Packet, slot, silence []int16, silencePayload, payloadBuf []byte) []byte {
 	t := s.queue.pop(slot)
 	samples := t.samples
 	switch {
@@ -591,9 +624,15 @@ func (s *Session) sendSlot(out *rtp.Packet, slot, silence []int16) {
 		if !t.hasDTMF { // a DTMF gap is silence on purpose
 			s.txFilled.Add(1)
 		}
+		if silencePayload != nil {
+			out.Payload = silencePayload
+			s.write(out)
+			break
+		}
 		fallthrough
 	default:
-		out.Payload = s.tx.encode(out.Payload[:0], samples)
+		payloadBuf = s.tx.encode(payloadBuf[:0], samples)
+		out.Payload = payloadBuf
 		s.write(out)
 	}
 	at := s.since(time.Now())
@@ -613,21 +652,21 @@ func (s *Session) sendSlot(out *rtp.Packet, slot, silence []int16) {
 	if r := s.rec.Load(); r != nil {
 		r.sent(samples)
 	}
+	return payloadBuf
 }
 
 // write sends one RTP packet and counts it. Pacer goroutine only.
-func (s *Session) write(p *rtp.Packet) bool {
+func (s *Session) write(p *rtp.Packet) {
 	if err := s.ms.WriteRTP(p); err != nil {
 		if s.ctx.Err() == nil {
 			s.log.DebugContext(s.ctx, "rtp write failed", "err", err)
 		}
-		return false
+		return
 	}
 	s.txOctets.Add(uint64(len(p.Payload)))
 	if s.txPackets.Add(1) == 1 {
 		s.emit(&sipstage.MediaFirstPacket{EventHeader: sipstage.EventHeader{At: s.since(time.Now())}, Direction: "tx", Remote: s.RemoteAddr()})
 	}
-	return true
 }
 
 // checkTimeout emits media.timeout once per period without RTP and returns

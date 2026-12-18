@@ -137,7 +137,7 @@ func TestSendDTMF(t *testing.T) {
 }
 
 func TestSendDTMFNeedsTelephoneEvent(t *testing.T) {
-	s := &Session{rx: g711{}}
+	s := &Session{rx: alawCodec}
 	s.ctx = t.Context()
 	assert.ErrorIs(t, s.SendDTMF("1", 100*time.Millisecond, 0), sipstage.ErrInvalidState)
 }
