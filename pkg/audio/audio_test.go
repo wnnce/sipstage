@@ -21,6 +21,13 @@ func TestDBFS(t *testing.T) {
 	assert.Equal(t, SilenceDBFS, DBFS(make([]int16, FrameSamples8k)))
 	// A full-scale sine has an RMS of -3.01 dBFS.
 	assert.InDelta(t, -3.01, DBFS(sine(32767)), 0.1)
+	// All -32768 exercises the int32 sign-bit boundary of VPMADDWD (2^31) and
+	// tail handling (non-multiple of 16).
+	minScale := make([]int16, 37)
+	for i := range minScale {
+		minScale[i] = -32768
+	}
+	assert.InDelta(t, 0.0, DBFS(minScale), 1e-6)
 }
 
 func TestPCM16LERoundTrip(t *testing.T) {
@@ -95,6 +102,76 @@ func TestResampleRoundTrip(t *testing.T) {
 	down := Downsample2x(nil, up)
 	require.Len(t, down, len(src))
 	assert.InDelta(t, DBFS(src), DBFS(down), 0.5)
+
+	// DC unity gain on constant signals.
+	dc := make([]int16, FrameSamples8k)
+	for i := range dc {
+		dc[i] = 10000
+	}
+	assert.Equal(t, dc, Downsample2x(nil, Upsample2x(nil, dc)))
+}
+
+func TestUpsampler2xStreamingAndFused(t *testing.T) {
+	src := Tone(1000, 100*time.Millisecond, Rate8k, 12000)
+
+	var whole Upsampler2x
+	want := whole.Process(nil, src)
+	require.Len(t, want, 2*len(src))
+
+	// Frame-by-frame streaming must be bit-exact with processing all at once.
+	var stream, fusedLE, fromLE Upsampler2x
+	var got, gotFromLE []int16
+	var gotLE []byte
+	for off := 0; off < len(src); off += FrameSamples8k {
+		chunk := src[off : off+FrameSamples8k]
+		got = stream.Process(got, chunk)
+		gotLE = fusedLE.ProcessPCM16LE(gotLE, chunk)
+		gotFromLE = fromLE.ProcessFromPCM16LE(gotFromLE, EncodePCM16LE(nil, chunk))
+	}
+	assert.Equal(t, want, got, "streaming matches whole")
+	assert.Equal(t, EncodePCM16LE(nil, want), gotLE, "fused ProcessPCM16LE is bit-exact")
+	assert.Equal(t, want, gotFromLE, "fused ProcessFromPCM16LE is bit-exact")
+
+	stream.Reset()
+	assert.Equal(t, want[:2*FrameSamples8k], stream.Process(nil, src[:FrameSamples8k]), "reset restores zero state")
+}
+
+func TestDownsampler2xStreamingAndFused(t *testing.T) {
+	src := Tone(1000, 100*time.Millisecond, Rate16k, 12000)
+	frame16k := SamplesPerFrame(Rate16k)
+
+	var whole Downsampler2x
+	want := whole.Process(nil, src)
+	require.Len(t, want, len(src)/2)
+
+	var stream, fusedLE, fromLE Downsampler2x
+	var got, gotFromLE []int16
+	var gotLE []byte
+	for off := 0; off < len(src); off += frame16k {
+		chunk := src[off : off+frame16k]
+		got = stream.Process(got, chunk)
+		gotLE = fusedLE.ProcessPCM16LE(gotLE, chunk)
+		gotFromLE = fromLE.ProcessFromPCM16LE(gotFromLE, EncodePCM16LE(nil, chunk))
+	}
+	assert.Equal(t, want, got, "streaming matches whole")
+	assert.Equal(t, EncodePCM16LE(nil, want), gotLE, "fused ProcessPCM16LE is bit-exact")
+	assert.Equal(t, want, gotFromLE, "fused ProcessFromPCM16LE is bit-exact")
+
+	stream.Reset()
+	assert.Equal(t, want[:FrameSamples8k], stream.Process(nil, src[:frame16k]), "reset restores zero state")
+}
+
+func TestDownsample2xAntiAliasing(t *testing.T) {
+	// Passband tone (1 kHz) survives with < 0.2 dB loss.
+	pass := Tone(1000, 100*time.Millisecond, Rate16k, 16000)
+	assert.InDelta(t, DBFS(pass), DBFS(Downsample2x(nil, pass)), 0.2)
+
+	// Stopband tone (6 kHz, above the 4 kHz Nyquist limit) is suppressed by > 45 dB.
+	stop := Tone(6000, 100*time.Millisecond, Rate16k, 16000)
+	var ds Downsampler2x
+	out := ds.Process(nil, stop)
+	// Skip the 16-sample filter startup transient when measuring steady-state attenuation.
+	assert.Less(t, DBFS(out[16:])-DBFS(stop), -45.0, "6 kHz stopband should be strongly attenuated")
 }
 
 func TestWAVRoundTrip(t *testing.T) {

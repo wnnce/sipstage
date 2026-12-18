@@ -2,6 +2,7 @@ package audio
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -47,15 +48,19 @@ type SpeechEdge struct {
 // hysteresis: a state change needs a run of MinSpeech active frames (or
 // MinSilence inactive frames), and the edge is stamped at the run's first frame.
 type SpeechDetector struct {
-	cfg      SpeechConfig
-	speaking bool
-	run      time.Duration
-	runStart time.Duration
+	cfg          SpeechConfig
+	threshMeanSq float64 // precomputed 10^(ThresholdDBFS/10) * 32768^2
+	speaking     bool
+	run          time.Duration
+	runStart     time.Duration
 }
 
 // NewSpeechDetector returns a detector in the silent state.
 func NewSpeechDetector(cfg SpeechConfig) *SpeechDetector {
-	return &SpeechDetector{cfg: cfg}
+	return &SpeechDetector{
+		cfg:          cfg,
+		threshMeanSq: math.Pow(10, cfg.ThresholdDBFS/10) * (32768.0 * 32768.0),
+	}
 }
 
 // Speaking reports whether the detector is currently in the speech state.
@@ -64,8 +69,12 @@ func (d *SpeechDetector) Speaking() bool { return d.speaking }
 // Feed processes one frame of duration dur captured at offset at.
 // It returns an edge when the frame confirms a state change.
 func (d *SpeechDetector) Feed(frame []int16, at, dur time.Duration) (SpeechEdge, bool) {
-	level := DBFS(frame)
-	active := level >= d.cfg.ThresholdDBFS
+	var sum uint64
+	active := false
+	if len(frame) > 0 {
+		sum = sumSquares(frame)
+		active = float64(sum) >= d.threshMeanSq*float64(len(frame))
+	}
 	if active != d.speaking {
 		if d.run == 0 {
 			d.runStart = at
@@ -84,5 +93,5 @@ func (d *SpeechDetector) Feed(frame []int16, at, dur time.Duration) (SpeechEdge,
 	}
 	d.speaking = !d.speaking
 	d.run = 0
-	return SpeechEdge{Start: d.speaking, At: d.runStart, LevelDBFS: level}, true
+	return SpeechEdge{Start: d.speaking, At: d.runStart, LevelDBFS: dbfsFromSumSq(sum, len(frame))}, true
 }
