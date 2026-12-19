@@ -16,13 +16,13 @@ type Log struct {
 	mu     sync.Mutex
 	ring   []sipstage.Event
 	last   uint64        // seq of the newest event; seqs start at 1
-	wake   chan struct{} // closed and replaced on every append
+	wake   chan struct{} // lazily created only while at least one subscriber waits
 	closed bool
 }
 
 // New returns a log keeping the last size events.
 func New(size int) *Log {
-	return &Log{ring: make([]sipstage.Event, size), wake: make(chan struct{})}
+	return &Log{ring: make([]sipstage.Event, size)}
 }
 
 // Append stores e and returns false once the log is closed. An event that
@@ -41,8 +41,10 @@ func (l *Log) Append(e sipstage.Event) bool {
 		e.Header().Seq = l.last
 	}
 	l.ring[l.index(l.last)] = e
-	close(l.wake)
-	l.wake = make(chan struct{})
+	if l.wake != nil {
+		close(l.wake)
+		l.wake = nil
+	}
 	return true
 }
 
@@ -52,12 +54,16 @@ func (l *Log) Close() {
 	defer l.mu.Unlock()
 	if !l.closed {
 		l.closed = true
-		close(l.wake)
+		if l.wake != nil {
+			close(l.wake)
+			l.wake = nil
+		}
 	}
 }
 
 // read returns the events after seq `after`, preceded by a gap event when
-// some of them were already overwritten.
+// some of them were already overwritten. A wake channel is only allocated
+// when there are no events to return and the log is still open.
 func (l *Log) read(after uint64) (events []sipstage.Event, wake <-chan struct{}, closed bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -79,7 +85,13 @@ func (l *Log) read(after uint64) (events []sipstage.Event, wake <-chan struct{},
 			events = append(events, e)
 		}
 	}
-	return events, l.wake, l.closed
+	if len(events) == 0 && !l.closed {
+		if l.wake == nil {
+			l.wake = make(chan struct{})
+		}
+		wake = l.wake
+	}
+	return events, wake, l.closed
 }
 
 func (l *Log) index(seq uint64) int {

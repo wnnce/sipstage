@@ -54,3 +54,30 @@ func TestEventLogKeepsMirroredSeqs(t *testing.T) {
 	}
 	assert.Equal(t, []uint64{3, 4, 9, 10}, seqs)
 }
+
+func TestEventLogLiveWake(t *testing.T) {
+	l := New(8)
+	done := make(chan []uint64, 1)
+	go func() {
+		var seqs []uint64
+		for e := range l.Subscribe(context.Background(), 0) {
+			seqs = append(seqs, e.Header().Seq)
+		}
+		done <- seqs
+	}()
+	for range 5 {
+		assert.True(t, l.Append(&sipstage.MediaUnderrun{}))
+	}
+	l.Close()
+	assert.False(t, l.Append(&sipstage.MediaUnderrun{}))
+	assert.Equal(t, []uint64{1, 2, 3, 4, 5}, <-done)
+}
+
+func BenchmarkEventLogAppend(b *testing.B) {
+	l := New(4096)
+	ev := &sipstage.MediaUnderrun{}
+	b.ReportAllocs()
+	for range b.N {
+		l.Append(ev)
+	}
+}
