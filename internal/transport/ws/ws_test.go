@@ -66,11 +66,11 @@ func (s fakeSession) MediaCall() (sipstage.Call, bool) { return nil, false }
 func TestResumeIsScopedToTheOwner(t *testing.T) {
 	platform := fakePlatform{sessions: map[string]Session{"s_1": fakeSession{owner: "alice"}}}
 	h := New(platform, nil, slog.New(slog.DiscardHandler))
-	c := newConn(h, engine.Principal{Name: "mallory"}, "test")
+	c := newConn(h, engine.Principal{Name: "mallory"}, protocol.NewBinaryV1(), "test")
 	t.Cleanup(c.cancel)
 
 	for _, id := range []string{"s_1", "s_unknown"} {
-		_, err := c.resume(protocol.Command{Type: protocol.CmdSessionResume, Params: []byte(`{"session_id":"` + id + `"}`)})
+		_, err := c.resume(&protocol.ResumeSessionCmd{SessionID: id})
 		require.ErrorIs(t, err, sipstage.ErrNotFound, "another owner's session looks like a missing one")
 	}
 	assert.Nil(t, c.current())
@@ -92,7 +92,7 @@ func (f *fakeCall) Audio() <-chan sipstage.AudioFrame {
 
 // On resume a call can be found twice; its audio is still sent once.
 func TestAudioOfACallIsSentOnce(t *testing.T) {
-	c := newConn(New(nil, nil, slog.New(slog.DiscardHandler)), engine.Principal{Name: "p"}, "test")
+	c := newConn(New(nil, nil, slog.New(slog.DiscardHandler)), engine.Principal{Name: "p"}, protocol.NewBinaryV1(), "test")
 	call := &fakeCall{frames: make(chan sipstage.AudioFrame)}
 	c.startAudio(call) // the session's media call
 	c.startAudio(call) // the replayed call.answered
@@ -122,7 +122,7 @@ func connect(t *testing.T, url string, answerPings bool) *testClient {
 	c := &testClient{answerPings: answerPings, closed: make(chan struct{})}
 	socket, resp, err := gws.NewClient(c, &gws.ClientOption{
 		Addr:          "ws" + strings.TrimPrefix(url, "http") + "/v1/ws",
-		RequestHeader: http.Header{"Sec-WebSocket-Protocol": {protocol.Subprotocol}},
+		RequestHeader: http.Header{"Sec-WebSocket-Protocol": {protocol.SubprotocolBinaryV1}},
 	})
 	require.NoError(t, err)
 	_ = resp.Body.Close()
@@ -161,7 +161,7 @@ func (doneSession) Done() <-chan struct{} { return make(chan struct{}) }
 // alive (a network failure not noticed yet) moves to the new connection.
 func TestNewestConnectionTakesTheSession(t *testing.T) {
 	h := New(nil, nil, slog.New(slog.DiscardHandler))
-	old, fresh := newConn(h, engine.Principal{Name: "p"}, "old"), newConn(h, engine.Principal{Name: "p"}, "new")
+	old, fresh := newConn(h, engine.Principal{Name: "p"}, protocol.NewBinaryV1(), "old"), newConn(h, engine.Principal{Name: "p"}, protocol.NewBinaryV1(), "new")
 	t.Cleanup(func() { old.cancel(); fresh.cancel() })
 	s := doneSession{fakeSession{owner: "p"}}
 	h.bind(s, old)

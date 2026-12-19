@@ -7,123 +7,77 @@ import (
 	"github.com/wnnce/sipstage/pkg/sipstage"
 )
 
-// execute runs one command and returns the ack result.
+// execute runs one typed command and returns the ack result.
 func (c *conn) execute(cmd protocol.Command) (any, error) {
-	switch cmd.Type {
-	case protocol.CmdSessionOpen:
-		return c.open(cmd)
-	case protocol.CmdSessionResume:
-		return c.resume(cmd)
+	switch m := cmd.(type) {
+	case *protocol.OpenSessionCmd:
+		return c.open(m)
+	case *protocol.ResumeSessionCmd:
+		return c.resume(m)
 	}
 
 	s := c.current()
 	if s == nil {
-		return nil, fmt.Errorf("ws: %s before session.open: %w", cmd.Type, sipstage.ErrInvalidState)
+		return nil, fmt.Errorf("ws: %s before session.open: %w", cmd.CommandName(), sipstage.ErrInvalidState)
 	}
-	switch cmd.Type {
-	case protocol.CmdSessionClose:
+	switch m := cmd.(type) {
+	case *protocol.CloseSessionCmd:
 		return nil, nil // closed by the command loop after the ack
-	case protocol.CmdNumberReserve:
-		var req sipstage.ReserveRequest
-		if err := protocol.DecodeParams(cmd, &req); err != nil {
-			return nil, err
-		}
-		return s.Reserve(c.ctx, req)
-	case protocol.CmdNumberRelease:
-		var req protocol.NumberRelease
-		if err := protocol.DecodeParams(cmd, &req); err != nil {
-			return nil, err
-		}
-		return nil, s.Release(c.ctx, req.Number)
-	case protocol.CmdCallDial:
-		var req sipstage.DialRequest
-		if err := protocol.DecodeParams(cmd, &req); err != nil {
-			return nil, err
-		}
-		call, err := s.Dial(c.ctx, req)
+	case *protocol.ReserveNumberCmd:
+		return s.Reserve(c.ctx, m.Request)
+	case *protocol.ReleaseNumberCmd:
+		return nil, s.Release(c.ctx, m.Number)
+	case *protocol.DialCallCmd:
+		call, err := s.Dial(c.ctx, m.Request)
 		if err != nil {
 			return nil, err
 		}
 		return call.Info(), nil
 	}
 
-	call, err := c.call(s, cmd.CallID)
+	call, err := c.call(s, cmd.CommandCallID())
 	if err != nil {
 		return nil, err
 	}
-	return nil, callCommand(c, call, cmd)
+	return callCommand(c, call, cmd)
 }
 
-func callCommand(c *conn, call sipstage.Call, cmd protocol.Command) error {
-	switch cmd.Type {
-	case protocol.CmdCallRing, protocol.CmdCallEarly, protocol.CmdCallAnswer, protocol.CmdCallHangup:
-		var p protocol.CallResponse
-		if err := protocol.DecodeParams(cmd, &p); err != nil {
-			return err
-		}
-		switch cmd.Type {
-		case protocol.CmdCallRing:
-			return call.Ring(c.ctx, p.Headers...)
-		case protocol.CmdCallEarly:
-			return call.EarlyMedia(c.ctx, p.Headers...)
-		case protocol.CmdCallAnswer:
-			return call.Answer(c.ctx, p.Headers...)
-		default:
-			return call.Hangup(c.ctx, p.Headers...)
-		}
-	case protocol.CmdCallReject:
-		var p protocol.CallReject
-		if err := protocol.DecodeParams(cmd, &p); err != nil {
-			return err
-		}
-		return call.Reject(c.ctx, p.Code, p.Reason, p.Headers...)
-	case protocol.CmdMediaMark:
-		var p protocol.MediaMark
-		if err := protocol.DecodeParams(cmd, &p); err != nil {
-			return err
-		}
-		return call.Mark(c.ctx, p.Name)
-	case protocol.CmdMediaClear:
-		return call.ClearAudio(c.ctx)
-	case protocol.CmdMediaPlay:
-		var p sipstage.PlayRequest
-		if err := protocol.DecodeParams(cmd, &p); err != nil {
-			return err
-		}
-		return call.Play(c.ctx, p)
-	case protocol.CmdSpeechDetect:
-		var p protocol.SpeechDetect
-		if err := protocol.DecodeParams(cmd, &p); err != nil {
-			return err
-		}
-		return call.DetectSpeech(c.ctx, p.Config)
-	case protocol.CmdRecordStart:
-		var p sipstage.RecordRequest
-		if err := protocol.DecodeParams(cmd, &p); err != nil {
-			return err
-		}
-		return call.StartRecording(c.ctx, p)
-	case protocol.CmdRecordStop:
-		return call.StopRecording(c.ctx)
-	case protocol.CmdMediaDTMF:
-		var p sipstage.DTMFRequest
-		if err := protocol.DecodeParams(cmd, &p); err != nil {
-			return err
-		}
-		return call.SendDTMF(c.ctx, p)
+func callCommand(c *conn, call sipstage.Call, cmd protocol.Command) (any, error) {
+	switch m := cmd.(type) {
+	case *protocol.RingCallCmd:
+		return nil, call.Ring(c.ctx, m.Headers...)
+	case *protocol.EarlyMediaCallCmd:
+		return nil, call.EarlyMedia(c.ctx, m.Headers...)
+	case *protocol.AnswerCallCmd:
+		return nil, call.Answer(c.ctx, m.Headers...)
+	case *protocol.RejectCallCmd:
+		return nil, call.Reject(c.ctx, m.Code, m.Reason, m.Headers...)
+	case *protocol.HangupCallCmd:
+		return nil, call.Hangup(c.ctx, m.Headers...)
+	case *protocol.MarkMediaCmd:
+		return nil, call.Mark(c.ctx, m.Name)
+	case *protocol.ClearMediaCmd:
+		return nil, call.ClearAudio(c.ctx)
+	case *protocol.PlayMediaCmd:
+		return nil, call.Play(c.ctx, m.Request)
+	case *protocol.DetectSpeechCmd:
+		return nil, call.DetectSpeech(c.ctx, m.Config)
+	case *protocol.StartRecordingCmd:
+		return nil, call.StartRecording(c.ctx, m.Request)
+	case *protocol.StopRecordingCmd:
+		return nil, call.StopRecording(c.ctx)
+	case *protocol.SendDTMFCmd:
+		return nil, call.SendDTMF(c.ctx, m.Request)
+	default:
+		return nil, fmt.Errorf("%w %q: %w", protocol.ErrUnknownCommand, cmd.CommandName(), sipstage.ErrInvalidArgument)
 	}
-	return fmt.Errorf("%w %q: %w", protocol.ErrUnknownCommand, cmd.Type, sipstage.ErrInvalidArgument)
 }
 
-func (c *conn) open(cmd protocol.Command) (any, error) {
+func (c *conn) open(cmd *protocol.OpenSessionCmd) (any, error) {
 	if c.current() != nil {
 		return nil, fmt.Errorf("ws: connection already has a session: %w", sipstage.ErrInvalidState)
 	}
-	var opts sipstage.SessionOptions
-	if err := protocol.DecodeParams(cmd, &opts); err != nil {
-		return nil, err
-	}
-	s, err := c.h.platform.Open(c.ctx, c.principal, opts)
+	s, err := c.h.platform.Open(c.ctx, c.principal, cmd.Options)
 	if err != nil {
 		return nil, err
 	}
@@ -131,20 +85,16 @@ func (c *conn) open(cmd protocol.Command) (any, error) {
 	return protocol.SessionInfo{SessionID: s.ID(), Options: s.Options()}, nil
 }
 
-func (c *conn) resume(cmd protocol.Command) (any, error) {
+func (c *conn) resume(cmd *protocol.ResumeSessionCmd) (any, error) {
 	if c.current() != nil {
 		return nil, fmt.Errorf("ws: connection already has a session: %w", sipstage.ErrInvalidState)
 	}
-	var p protocol.SessionResume
-	if err := protocol.DecodeParams(cmd, &p); err != nil {
-		return nil, err
-	}
-	s, ok := c.h.platform.Session(p.SessionID)
+	s, ok := c.h.platform.Session(cmd.SessionID)
 	if !ok || s.Owner() != c.principal.Name {
-		return nil, fmt.Errorf("ws: session %s: %w", p.SessionID, sipstage.ErrNotFound)
+		return nil, fmt.Errorf("ws: session %s: %w", cmd.SessionID, sipstage.ErrNotFound)
 	}
-	c.attach(s, p.AfterSeq)
-	c.h.log.InfoContext(c.ctx, "session resumed", "after_seq", p.AfterSeq)
+	c.attach(s, cmd.AfterSeq)
+	c.h.log.InfoContext(c.ctx, "session resumed", "after_seq", cmd.AfterSeq)
 	info := protocol.SessionInfo{SessionID: s.ID(), Options: s.Options()}
 	if call, ok := s.MediaCall(); ok {
 		info.MediaCallID = call.ID()

@@ -2,7 +2,6 @@ package ws
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -20,7 +19,8 @@ import (
 
 // conn is one WebSocket connection. Its lifetime is its ctx, cancelled when
 // the socket closes. Commands run one at a time on the command loop so they
-// keep their order; uplink audio bypasses it.
+// keep their order; uplink audio bypasses it. All wire encoding and decoding
+// lives in codec.
 type conn struct {
 	gws.BuiltinEventHandler
 
@@ -30,6 +30,7 @@ type conn struct {
 
 	h         *Handler
 	principal engine.Principal
+	codec     protocol.Codec
 	socket    *gws.Conn
 	commands  chan protocol.Command
 	session   atomic.Pointer[Session] // set once by open or resume; see current
@@ -39,22 +40,48 @@ type conn struct {
 	pumping map[string]bool // calls whose downlink audio is being sent
 }
 
-func newConn(h *Handler, p engine.Principal, remote string) *conn {
+func newConn(h *Handler, p engine.Principal, codec protocol.Codec, remote string) *conn {
 	// The request ctx ends with the HTTP handler, so the connection gets its own.
 	ctx, cancel := context.WithCancel(context.Background())
 	ctx = logging.WithAttrs(ctx, slog.String("owner", p.Name), slog.String("remote", remote))
 	return &conn{
-		ctx: ctx, cancel: cancel, h: h, principal: p,
+		ctx: ctx, cancel: cancel, h: h, principal: p, codec: codec,
 		commands: make(chan protocol.Command, commandQueue),
 		pumping:  make(map[string]bool),
 	}
+}
+
+// Write implements protocol.Writer, sending p without copying p.Body.
+func (c *conn) Write(p protocol.Packet) error {
+	op := gws.OpcodeBinary
+	if p.Op == protocol.OpcodeText {
+		op = gws.OpcodeText
+	}
+	_ = c.socket.SetWriteDeadline(time.Now().Add(c.h.timeouts.write))
+	var err error
+	switch {
+	case p.HeadLen > 0 && len(p.Body) > 0:
+		err = c.socket.Writev(op, p.Head[:p.HeadLen], p.Body)
+	case p.HeadLen > 0:
+		err = c.socket.WriteMessage(op, p.Head[:p.HeadLen])
+	default:
+		err = c.socket.WriteMessage(op, p.Body)
+	}
+	if err != nil && c.ctx.Err() == nil {
+		c.h.log.DebugContext(c.ctx, "websocket write failed", "err", err)
+	}
+	return err
 }
 
 // OnOpen implements gws.Event.
 func (c *conn) OnOpen(socket *gws.Conn) {
 	c.socket = socket
 	c.h.connections.Add(1)
-	c.h.log.InfoContext(c.ctx, "websocket connected")
+	sub := ""
+	if c.codec != nil {
+		sub = c.codec.Subprotocol()
+	}
+	c.h.log.InfoContext(c.ctx, "websocket connected", "protocol", sub)
 	c.alive()
 	c.wg.Go(c.commandLoop)
 	c.wg.Go(c.keepalive)
@@ -113,35 +140,28 @@ func (c *conn) OnPing(socket *gws.Conn, payload []byte) {
 }
 
 // OnMessage implements gws.Event. It runs on the read loop: audio is handled
-// inline, commands are decoded (copied) and queued.
+// inline, decoded commands are queued for ordered execution.
 func (c *conn) OnMessage(_ *gws.Conn, msg *gws.Message) {
 	defer func() { _ = msg.Close() }()
 	c.alive()
-	if msg.Opcode != gws.OpcodeBinary {
-		c.write(protocol.ErrorFrame("", fmt.Errorf("ws: binary frames only: %w", sipstage.ErrInvalidArgument)))
-		return
+	op := protocol.OpcodeBinary
+	if msg.Opcode == gws.OpcodeText {
+		op = protocol.OpcodeText
 	}
-	f, err := protocol.Decode(msg.Bytes())
+	in, err := c.codec.DecodeClient(op, msg.Bytes())
 	if err != nil {
-		c.write(protocol.ErrorFrame("", fmt.Errorf("ws: %w: %w", sipstage.ErrInvalidArgument, err)))
+		_ = c.codec.WriteError(c, "", fmt.Errorf("ws: %w", err))
 		return
 	}
-	switch f.Type {
-	case protocol.TypeAudio:
-		c.uplink(f.Payload)
-	case protocol.TypeCommand:
-		var cmd protocol.Command
-		if err := json.Unmarshal(f.Payload, &cmd); err != nil {
-			c.write(protocol.ErrorFrame("", fmt.Errorf("ws: decode command: %w: %w", sipstage.ErrInvalidArgument, err)))
-			return
-		}
+	switch m := in.(type) {
+	case protocol.AudioMessage:
+		c.uplink(m.Frame)
+	case protocol.Command:
 		select {
-		case c.commands <- cmd:
+		case c.commands <- m:
 		default:
-			c.write(protocol.ErrorFrame(cmd.ID, fmt.Errorf("ws: too many pending commands: %w", sipstage.ErrInvalidState)))
+			_ = c.codec.WriteError(c, m.CommandID(), fmt.Errorf("ws: too many pending commands: %w", sipstage.ErrInvalidState))
 		}
-	default:
-		c.write(protocol.ErrorFrame("", fmt.Errorf("ws: unexpected frame type %d: %w", f.Type, sipstage.ErrInvalidArgument)))
 	}
 }
 
@@ -153,7 +173,7 @@ func (c *conn) current() Session {
 	return nil
 }
 
-func (c *conn) uplink(payload []byte) {
+func (c *conn) uplink(frame sipstage.AudioFrame) {
 	s := c.current()
 	if s == nil {
 		c.dropped.Add(1)
@@ -164,12 +184,8 @@ func (c *conn) uplink(payload []byte) {
 		c.dropped.Add(1)
 		return
 	}
-	frame, err := protocol.DecodeAudio(payload)
-	if err == nil {
-		err = call.SendAudio(c.ctx, frame)
-	}
-	if err != nil && !errors.Is(err, sipstage.ErrCallEnded) {
-		c.write(protocol.ErrorFrame("", err))
+	if err := call.SendAudio(c.ctx, frame); err != nil && !errors.Is(err, sipstage.ErrCallEnded) {
+		_ = c.codec.WriteError(c, "", err)
 	}
 }
 
@@ -181,18 +197,16 @@ func (c *conn) commandLoop() {
 		case cmd := <-c.commands:
 			result, err := c.execute(cmd)
 			if err != nil {
-				c.h.log.InfoContext(c.ctx, "command failed", "command", cmd.Type, "id", cmd.ID, "call_id", cmd.CallID, "err", err)
-				c.write(protocol.ErrorFrame(cmd.ID, err))
+				c.h.log.InfoContext(c.ctx, "command failed", "command", cmd.CommandName(), "id", cmd.CommandID(), "call_id", cmd.CommandCallID(), "err", err)
+				_ = c.codec.WriteError(c, cmd.CommandID(), err)
 				continue
 			}
-			c.h.log.DebugContext(c.ctx, "command done", "command", cmd.Type, "id", cmd.ID, "call_id", cmd.CallID)
-			ack, err := protocol.AckFrame(cmd.ID, result)
-			if err != nil {
-				c.write(protocol.ErrorFrame(cmd.ID, err))
+			c.h.log.DebugContext(c.ctx, "command done", "command", cmd.CommandName(), "id", cmd.CommandID(), "call_id", cmd.CommandCallID())
+			if err := c.codec.WriteAck(c, cmd.CommandID(), result); err != nil {
+				_ = c.codec.WriteError(c, cmd.CommandID(), err)
 				continue
 			}
-			c.write(ack)
-			if cmd.Type == protocol.CmdSessionClose {
+			if _, isClose := cmd.(*protocol.CloseSessionCmd); isClose {
 				// Acknowledge first: closing ends the event stream, which closes the socket.
 				_ = c.current().Close()
 			}
@@ -214,13 +228,11 @@ func (c *conn) attach(s Session, afterSeq uint64) {
 // pump starts; when the session ends the connection is closed.
 func (c *conn) pumpEvents(s Session, afterSeq uint64) {
 	for e := range s.Events(c.ctx, afterSeq) {
-		f, err := protocol.EventFrame(e)
-		if err != nil {
+		if err := c.codec.WriteEvent(c, e); err != nil {
 			c.h.log.ErrorContext(c.ctx, "encode event failed", "kind", e.Kind(), "err", err)
 			continue
 		}
-		c.write(f)
-		if e.Kind() == sipstage.KindCallAnswered {
+		if e.Kind() == sipstage.KindCallAnswered || e.Kind() == sipstage.KindCallEarlyMedia {
 			if call, ok := s.Call(e.Header().CallID); ok {
 				c.startAudio(call)
 			}
@@ -232,7 +244,6 @@ func (c *conn) pumpEvents(s Session, afterSeq uint64) {
 	}
 }
 
-// pumpAudio forwards the downlink audio of one call until it ends.
 // startAudio sends the downlink audio of call unless it is already being
 // sent: on resume the call can be both the session's media call and the
 // subject of a replayed call.answered, and two readers of one channel would
@@ -267,25 +278,9 @@ func (c *conn) pumpAudio(call sipstage.Call) {
 	}
 }
 
-// writeAudio sends a downlink frame without copying its data, then
-// releases it: gws has written the bytes when Writev returns.
+// writeAudio sends a downlink frame via the connection's codec, then
+// releases its pooled buffer once Write returns.
 func (c *conn) writeAudio(f sipstage.AudioFrame) {
 	defer f.Release()
-	prefix, err := protocol.AudioPrefix(f)
-	if err != nil {
-		return
-	}
-	_ = c.socket.SetWriteDeadline(time.Now().Add(c.h.timeouts.write))
-	if err := c.socket.Writev(gws.OpcodeBinary, prefix[:], f.Data); err != nil && c.ctx.Err() == nil {
-		c.h.log.DebugContext(c.ctx, "websocket write failed", "err", err)
-	}
-}
-
-// write sends one frame. A client that stops reading makes it time out,
-// and gws closes the connection on a write error.
-func (c *conn) write(f protocol.Frame) {
-	_ = c.socket.SetWriteDeadline(time.Now().Add(c.h.timeouts.write))
-	if err := c.socket.Writev(gws.OpcodeBinary, f.Header(), f.Payload); err != nil && c.ctx.Err() == nil {
-		c.h.log.DebugContext(c.ctx, "websocket write failed", "err", err)
-	}
+	_ = c.codec.WriteAudio(c, f)
 }

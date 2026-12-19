@@ -25,7 +25,7 @@ var callStates = [...]sipstage.CallState{
 }
 
 // call is a remote call. Commands go through the session; audio frames are
-// written directly.
+// written directly via the session's protocol codec.
 type call struct {
 	s      *session
 	info   sipstage.CallInfo
@@ -47,8 +47,10 @@ func (c *call) State() sipstage.CallState         { return callStates[c.state.Lo
 func (c *call) Audio() <-chan sipstage.AudioFrame { return c.frames }
 func (c *call) Done() <-chan struct{}             { return c.done }
 
+func (c *call) hdr() protocol.CommandHeader { return protocol.CommandHeader{CallID: c.info.ID} }
+
 func (c *call) Ring(ctx context.Context, headers ...sipstage.Header) error {
-	if err := c.command(ctx, protocol.CmdCallRing, protocol.CallResponse{Headers: headers}); err != nil {
+	if err := c.command(ctx, &protocol.RingCallCmd{CommandHeader: c.hdr(), Headers: headers}); err != nil {
 		return err
 	}
 	c.state.CompareAndSwap(stateIncoming, stateRinging)
@@ -58,7 +60,7 @@ func (c *call) Ring(ctx context.Context, headers ...sipstage.Header) error {
 // EarlyMedia returns after the platform sent the 183; the call can carry
 // audio from then on, even if call.early_media has not been read yet.
 func (c *call) EarlyMedia(ctx context.Context, headers ...sipstage.Header) error {
-	if err := c.command(ctx, protocol.CmdCallEarly, protocol.CallResponse{Headers: headers}); err != nil {
+	if err := c.command(ctx, &protocol.EarlyMediaCallCmd{CommandHeader: c.hdr(), Headers: headers}); err != nil {
 		return err
 	}
 	c.s.adoptMediaCall(c.info.ID, stateEarly)
@@ -68,7 +70,7 @@ func (c *call) EarlyMedia(ctx context.Context, headers ...sipstage.Header) error
 // Answer returns after the platform confirmed the answer; the call can carry
 // audio from then on, even if call.answered has not been read yet.
 func (c *call) Answer(ctx context.Context, headers ...sipstage.Header) error {
-	if err := c.command(ctx, protocol.CmdCallAnswer, protocol.CallResponse{Headers: headers}); err != nil {
+	if err := c.command(ctx, &protocol.AnswerCallCmd{CommandHeader: c.hdr(), Headers: headers}); err != nil {
 		return err
 	}
 	c.s.adoptMediaCall(c.info.ID, stateAnswered)
@@ -76,11 +78,11 @@ func (c *call) Answer(ctx context.Context, headers ...sipstage.Header) error {
 }
 
 func (c *call) Reject(ctx context.Context, code int, reason string, headers ...sipstage.Header) error {
-	return c.command(ctx, protocol.CmdCallReject, protocol.CallReject{Code: code, Reason: reason, Headers: headers})
+	return c.command(ctx, &protocol.RejectCallCmd{CommandHeader: c.hdr(), Code: code, Reason: reason, Headers: headers})
 }
 
 func (c *call) Hangup(ctx context.Context, headers ...sipstage.Header) error {
-	return c.command(ctx, protocol.CmdCallHangup, protocol.CallResponse{Headers: headers})
+	return c.command(ctx, &protocol.HangupCallCmd{CommandHeader: c.hdr(), Headers: headers})
 }
 
 // SendAudio writes one uplink frame. The platform routes it to the session's
@@ -92,46 +94,42 @@ func (c *call) SendAudio(_ context.Context, frame sipstage.AudioFrame) error {
 	if s := c.state.Load(); c.s.mediaCall.Load() != c || (s != stateAnswered && s != stateEarly) {
 		return fmt.Errorf("client: call %s has no media: %w", c.info.ID, sipstage.ErrInvalidState)
 	}
-	prefix, err := protocol.AudioPrefix(frame)
-	if err != nil {
-		return err
-	}
-	return c.s.writeParts(prefix[:], frame.Data)
+	return c.s.codec.WriteAudio(c.s, frame)
 }
 
 func (c *call) Mark(ctx context.Context, name string) error {
-	return c.command(ctx, protocol.CmdMediaMark, protocol.MediaMark{Name: name})
+	return c.command(ctx, &protocol.MarkMediaCmd{CommandHeader: c.hdr(), Name: name})
 }
 
 func (c *call) ClearAudio(ctx context.Context) error {
-	return c.command(ctx, protocol.CmdMediaClear, nil)
+	return c.command(ctx, &protocol.ClearMediaCmd{CommandHeader: c.hdr()})
 }
 
 func (c *call) Play(ctx context.Context, req sipstage.PlayRequest) error {
-	return c.command(ctx, protocol.CmdMediaPlay, req)
+	return c.command(ctx, &protocol.PlayMediaCmd{CommandHeader: c.hdr(), Request: req})
 }
 
 func (c *call) DetectSpeech(ctx context.Context, cfg *audio.SpeechConfig) error {
-	return c.command(ctx, protocol.CmdSpeechDetect, protocol.SpeechDetect{Config: cfg})
+	return c.command(ctx, &protocol.DetectSpeechCmd{CommandHeader: c.hdr(), Config: cfg})
 }
 
 func (c *call) StartRecording(ctx context.Context, req sipstage.RecordRequest) error {
-	return c.command(ctx, protocol.CmdRecordStart, req)
+	return c.command(ctx, &protocol.StartRecordingCmd{CommandHeader: c.hdr(), Request: req})
 }
 
 func (c *call) StopRecording(ctx context.Context) error {
-	return c.command(ctx, protocol.CmdRecordStop, nil)
+	return c.command(ctx, &protocol.StopRecordingCmd{CommandHeader: c.hdr()})
 }
 
 func (c *call) SendDTMF(ctx context.Context, req sipstage.DTMFRequest) error {
-	return c.command(ctx, protocol.CmdMediaDTMF, req)
+	return c.command(ctx, &protocol.SendDTMFCmd{CommandHeader: c.hdr(), Request: req})
 }
 
-func (c *call) command(ctx context.Context, typ string, params any) error {
+func (c *call) command(ctx context.Context, cmd protocol.Command) error {
 	if c.state.Load() == stateEnded {
 		return sipstage.ErrCallEnded
 	}
-	_, err := c.s.do(ctx, typ, c.info.ID, params)
+	_, err := c.s.do(ctx, cmd)
 	return err
 }
 
@@ -160,7 +158,7 @@ func (c *call) end() {
 	c.once.Do(func() {
 		c.state.Store(stateEnded)
 		c.s.mediaCall.CompareAndSwap(c, nil)
-		close(c.frames)
 		close(c.done)
+		close(c.frames)
 	})
 }

@@ -1,11 +1,13 @@
-// Package ws serves the sipstage WebSocket protocol (docs/protocol.md) with
-// gws. One connection carries one session: commands in, events and audio out.
+// Package ws serves sipstage WebSocket sessions (docs/protocol.md) with gws.
+// One connection carries one session and uses the protocol.Codec negotiated
+// via Sec-WebSocket-Protocol: commands in, events and audio out.
 package ws
 
 import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,11 +61,25 @@ type Session interface {
 	MediaCall() (sipstage.Call, bool)
 }
 
+// Option configures a Handler.
+type Option func(*Handler)
+
+// WithRegistry sets the protocol registry used to negotiate codecs per
+// connection. Defaults to protocol.DefaultRegistry().
+func WithRegistry(r *protocol.Registry) Option {
+	return func(h *Handler) {
+		if r != nil {
+			h.registry = r
+		}
+	}
+}
+
 // Handler upgrades HTTP requests to sipstage WebSocket connections and keeps
 // track of which connection a session is attached to.
 type Handler struct {
 	platform  Platform
 	principal PrincipalFunc
+	registry  *protocol.Registry
 	log       *slog.Logger
 	timeouts  timeouts
 
@@ -80,8 +96,19 @@ type binding struct {
 }
 
 // New returns a handler serving sessions of platform.
-func New(platform Platform, principal PrincipalFunc, log *slog.Logger) *Handler {
-	return &Handler{platform: platform, principal: principal, log: log, timeouts: defaultTimeouts, bindings: make(map[string]*binding)}
+func New(platform Platform, principal PrincipalFunc, log *slog.Logger, opts ...Option) *Handler {
+	h := &Handler{
+		platform:  platform,
+		principal: principal,
+		registry:  protocol.DefaultRegistry(),
+		log:       log,
+		timeouts:  defaultTimeouts,
+		bindings:  make(map[string]*binding),
+	}
+	for _, o := range opts {
+		o(h)
+	}
+	return h
 }
 
 // Connections returns the number of open connections.
@@ -94,9 +121,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	c := newConn(h, p, r.RemoteAddr)
+	supported := h.registry.Subprotocols()
+	c := newConn(h, p, nil, r.RemoteAddr)
 	up := gws.NewUpgrader(c, &gws.ServerOption{
-		SubProtocols:       []string{protocol.Subprotocol},
+		SubProtocols:       supported,
 		ReadMaxPayloadSize: maxFrameSize,
 		HandshakeTimeout:   5 * time.Second,
 	})
@@ -105,11 +133,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.log.WarnContext(c.ctx, "websocket upgrade failed", "err", err)
 		return
 	}
-	if socket.SubProtocol() != protocol.Subprotocol {
-		h.log.WarnContext(c.ctx, "websocket without the sipstage subprotocol", "subprotocol", socket.SubProtocol())
-		_ = socket.WriteClose(1002, []byte("subprotocol "+protocol.Subprotocol+" required"))
+	codec, ok := h.registry.New(socket.SubProtocol())
+	if !ok {
+		h.log.WarnContext(c.ctx, "websocket without a supported subprotocol", "subprotocol", socket.SubProtocol())
+		_ = socket.WriteClose(1002, []byte("subprotocol required: "+strings.Join(supported, ", ")))
 		return
 	}
+	c.codec = codec
 	go socket.ReadLoop()
 }
 

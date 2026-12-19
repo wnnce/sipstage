@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -42,8 +41,8 @@ const (
 var ErrDisconnected = errors.New("client: disconnected, resuming the session")
 
 type reply struct {
-	result json.RawMessage
-	err    error
+	ack protocol.AckMessage
+	err error
 }
 
 // session is a remote session. It lasts as long as its connection, or,
@@ -57,6 +56,7 @@ type session struct {
 	done   chan struct{}
 	log    *slog.Logger
 	client *Client
+	codec  protocol.Codec
 
 	conn     atomic.Pointer[gws.Conn] // nil while reconnecting
 	id       string
@@ -83,6 +83,7 @@ func newSession(c *Client) *session {
 		done:    make(chan struct{}),
 		log:     c.log,
 		client:  c,
+		codec:   c.proto(),
 		events:  eventlog.New(eventBuffer),
 		pending: make(map[string]chan reply),
 		calls:   make(map[string]*call),
@@ -98,16 +99,16 @@ func (s *session) Done() <-chan struct{} { return s.done }
 // Reserve implements sipstage.Session.
 func (s *session) Reserve(ctx context.Context, req sipstage.ReserveRequest) (sipstage.Reservation, error) {
 	var r sipstage.Reservation
-	raw, err := s.do(ctx, protocol.CmdNumberReserve, "", req)
+	ack, err := s.do(ctx, &protocol.ReserveNumberCmd{Request: req})
 	if err == nil {
-		err = json.Unmarshal(raw, &r)
+		err = ack.DecodeResult(&r)
 	}
 	return r, err
 }
 
 // Release implements sipstage.Session.
 func (s *session) Release(ctx context.Context, number string) error {
-	_, err := s.do(ctx, protocol.CmdNumberRelease, "", protocol.NumberRelease{Number: number})
+	_, err := s.do(ctx, &protocol.ReleaseNumberCmd{Number: number})
 	return err
 }
 
@@ -118,12 +119,12 @@ func (s *session) Events(ctx context.Context, afterSeq uint64) iter.Seq[sipstage
 
 // Dial implements sipstage.Session.
 func (s *session) Dial(ctx context.Context, req sipstage.DialRequest) (sipstage.Call, error) {
-	raw, err := s.do(ctx, protocol.CmdCallDial, "", req)
+	ack, err := s.do(ctx, &protocol.DialCallCmd{Request: req})
 	if err != nil {
 		return nil, err
 	}
 	var info sipstage.CallInfo
-	if err := json.Unmarshal(raw, &info); err != nil {
+	if err := ack.DecodeResult(&info); err != nil {
 		return nil, fmt.Errorf("client: decode call info: %w", err)
 	}
 	return s.trackCall(info, stateDialing), nil
@@ -157,7 +158,7 @@ func (s *session) Close() error {
 	s.closing.Store(true)
 	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 	defer cancel()
-	_, err := s.do(ctx, protocol.CmdSessionClose, "", nil)
+	_, err := s.do(ctx, &protocol.CloseSessionCmd{})
 	select {
 	case <-s.done:
 	case <-ctx.Done():
@@ -174,49 +175,35 @@ func (s *session) Close() error {
 }
 
 // do sends a command and waits for its ack or error.
-func (s *session) do(ctx context.Context, typ, callID string, params any) (json.RawMessage, error) {
-	cmd := protocol.Command{ID: strconv.FormatUint(s.nextID.Add(1), 10), Type: typ, CallID: callID}
-	if params != nil {
-		raw, err := json.Marshal(params)
-		if err != nil {
-			return nil, fmt.Errorf("client: encode %s: %w", typ, err)
-		}
-		cmd.Params = raw
-	}
-	f, err := protocol.JSONFrame(protocol.TypeCommand, cmd)
-	if err != nil {
-		return nil, err
-	}
+func (s *session) do(ctx context.Context, cmd protocol.Command) (protocol.AckMessage, error) {
+	id := strconv.FormatUint(s.nextID.Add(1), 10)
+	cmd.SetCommandID(id)
 
 	ch := make(chan reply, 1)
 	s.mu.Lock()
-	s.pending[cmd.ID] = ch
+	s.pending[id] = ch
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		delete(s.pending, cmd.ID)
+		delete(s.pending, id)
 		s.mu.Unlock()
 	}()
 
-	if err := s.write(f); err != nil {
-		return nil, err
+	if err := s.codec.WriteCommand(s, cmd); err != nil {
+		return protocol.AckMessage{}, err
 	}
 	select {
 	case r := <-ch:
-		return r.result, r.err
+		return r.ack, r.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return protocol.AckMessage{}, ctx.Err()
 	case <-s.ctx.Done():
-		return nil, sipstage.ErrSessionClosed
+		return protocol.AckMessage{}, sipstage.ErrSessionClosed
 	}
 }
 
-func (s *session) write(f protocol.Frame) error {
-	return s.writeParts(f.Header(), f.Payload)
-}
-
-// writeParts sends one binary message made of parts.
-func (s *session) writeParts(parts ...[]byte) error {
+// Write implements protocol.Writer, sending p without copying p.Body.
+func (s *session) Write(p protocol.Packet) error {
 	if s.ctx.Err() != nil {
 		return sipstage.ErrSessionClosed
 	}
@@ -224,7 +211,20 @@ func (s *session) writeParts(parts ...[]byte) error {
 	if conn == nil {
 		return ErrDisconnected
 	}
-	if err := conn.Writev(gws.OpcodeBinary, parts...); err != nil {
+	op := gws.OpcodeBinary
+	if p.Op == protocol.OpcodeText {
+		op = gws.OpcodeText
+	}
+	var err error
+	switch {
+	case p.HeadLen > 0 && len(p.Body) > 0:
+		err = conn.Writev(op, p.Head[:p.HeadLen], p.Body)
+	case p.HeadLen > 0:
+		err = conn.WriteMessage(op, p.Head[:p.HeadLen])
+	default:
+		err = conn.WriteMessage(op, p.Body)
+	}
+	if err != nil {
 		return fmt.Errorf("client: write: %w", err)
 	}
 	return nil
@@ -234,37 +234,29 @@ func (s *session) writeParts(parts ...[]byte) error {
 func (s *session) OnMessage(socket *gws.Conn, msg *gws.Message) {
 	defer func() { _ = msg.Close() }()
 	_ = socket.SetReadDeadline(time.Now().Add(readTimeout))
-	f, err := protocol.Decode(msg.Bytes())
+	op := protocol.OpcodeBinary
+	if msg.Opcode == gws.OpcodeText {
+		op = protocol.OpcodeText
+	}
+	m, err := s.codec.DecodeServer(op, msg.Bytes())
 	if err != nil {
-		s.log.Warn("bad frame from platform", "err", err)
+		s.log.Warn("bad message from platform", "err", err)
 		return
 	}
-	switch f.Type {
-	case protocol.TypeAudio:
-		s.receiveAudio(f.Payload)
-	case protocol.TypeEvent:
-		ack, e, err := protocol.DecodeEventPayload(f.Payload)
-		switch {
-		case err != nil:
-			s.log.Warn("bad event from platform", "err", err)
-		case ack != nil:
-			s.resolve(ack.ID, reply{result: ack.Result})
-		default:
-			s.receiveEvent(e)
-		}
-	case protocol.TypeError:
-		var e protocol.Error
-		if err := json.Unmarshal(f.Payload, &e); err != nil {
-			s.log.Warn("bad error frame from platform", "err", err)
-			return
-		}
-		if e.ID == "" || !s.resolve(e.ID, reply{err: e.Err()}) {
-			s.log.Warn("platform reported an error", "code", e.Code, "message", e.Message)
+	switch v := m.(type) {
+	case protocol.AudioMessage:
+		s.receiveAudio(v.Frame)
+	case protocol.AckMessage:
+		s.resolve(v.ID, reply{ack: v})
+	case protocol.EventMessage:
+		s.receiveEvent(v.Event)
+	case protocol.ErrorMessage:
+		if v.ID == "" || !s.resolve(v.ID, reply{err: v.Err()}) {
+			s.log.Warn("platform reported an error", "code", v.Code, "message", v.Message)
 		}
 	}
 }
 
-// OnClose implements gws.Event: everything of this session ends.
 // OnPing implements gws.Event: the platform's ping shows it is alive.
 func (s *session) OnPing(socket *gws.Conn, payload []byte) {
 	_ = socket.SetReadDeadline(time.Now().Add(readTimeout))
@@ -318,13 +310,13 @@ func (s *session) reattach(deadline time.Time) error {
 	go conn.ReadLoop()
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	raw, err := s.do(ctx, protocol.CmdSessionResume, "", protocol.SessionResume{SessionID: s.id, AfterSeq: s.lastSeq.Load()})
+	ack, err := s.do(ctx, &protocol.ResumeSessionCmd{SessionID: s.id, AfterSeq: s.lastSeq.Load()})
 	if err != nil {
 		s.abandon(conn)
 		return err
 	}
 	var info protocol.SessionInfo
-	if err := json.Unmarshal(raw, &info); err == nil && info.MediaCallID != "" {
+	if err := ack.DecodeResult(&info); err == nil && info.MediaCallID != "" {
 		s.adoptMediaCall(info.MediaCallID, stateAnswered)
 	}
 	return nil
@@ -421,15 +413,10 @@ func (s *session) adoptMediaCall(callID string, state int32) {
 	s.mediaCall.Store(c)
 }
 
-func (s *session) receiveAudio(payload []byte) {
+func (s *session) receiveAudio(f sipstage.AudioFrame) {
 	c := s.mediaCall.Load()
 	if c == nil {
 		return
 	}
-	f, err := protocol.DecodeAudio(payload)
-	if err != nil {
-		s.log.Warn("bad audio frame from platform", "err", err)
-		return
-	}
-	c.deliver(f.WithBuffer(buf.Copy(f.Data))) // the message buffer is reused
+	c.deliver(f.WithBuffer(buf.Copy(f.Data))) // the message buffer may be reused by gws
 }

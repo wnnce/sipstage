@@ -64,12 +64,12 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 	}
 	out := api.EventList{Events: make([]json.RawMessage, 0, len(events))}
 	for _, e := range events {
-		f, err := protocol.EventFrame(e)
+		raw, err := protocol.MarshalEventJSON(e)
 		if err != nil {
 			h.Error(w, r, err)
 			return
 		}
-		out.Events = append(out.Events, f.Payload)
+		out.Events = append(out.Events, raw)
 	}
 	h.OK(w, out)
 }

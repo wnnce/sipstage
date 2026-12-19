@@ -13,8 +13,12 @@ Items marked *planned* are not implemented yet.
 
 ## 1. Connections and sessions
 
-- Endpoint: `GET /v1/ws` with `Authorization: Bearer <token>` and subprotocol
-  `Sec-WebSocket-Protocol: sipstage.v1`.
+- Endpoint: `GET /v1/ws` with `Authorization: Bearer <token>` and
+  `Sec-WebSocket-Protocol` selecting a supported codec:
+  - `sipstage.v1`: binary framing with raw audio payloads (section 2).
+  - `sipstage.v1.json`: UTF-8 JSON text frames with base64 audio payloads (section 8).
+  Different clients may connect concurrently with different codecs, and a
+  detached session may be resumed using a different codec.
 - One WebSocket carries one session. The first command must be one of:
   - `session.open`: create a session with the options in section 4.
   - `session.resume`: reattach to a detached session with
@@ -305,10 +309,29 @@ The admin port listens separately and should be bound to a private address:
   will be a separately authorized admin feature.
 - Dialing anywhere: `call.dial` reaches only the token's `dial_targets`.
 
-## 8. Compatibility encoding (planned)
+## 8. JSON text protocol (`sipstage.v1.json`)
 
-So that existing voice-bot frameworks can connect unchanged, a JSON encoding
-with base64 audio is planned. It will follow the WebSocket media-stream
-conventions common among telephony platforms (`media`, `mark`, `clear` and
-similar events). It is another encoding of the same session; the platform
-keeps a single implementation.
+Connecting with `Sec-WebSocket-Protocol: sipstage.v1.json` carries the same
+commands, acknowledgements, errors, events and audio over UTF-8 WebSocket text
+frames without binary headers:
+
+- **Commands (consumer → platform):** the same JSON object as section 3
+  (`{"id": "...", "type": "...", "call_id": "...", "params": {...}}`).
+- **Events and `ack` (platform → consumer):** the same JSON objects as
+  sections 3 and 5 (`{"type": "ack", ...}` or `{"type": "<event>", ...}`).
+- **Errors (platform → consumer):**
+  `{"type": "error", "id": "...", "code": "...", "message": "..."}`.
+- **Audio (both directions):**
+  ```json
+  {
+    "type": "media.audio",
+    "ts_ns": 1830000000,
+    "rtp_ts": 160,
+    "seq": 1,
+    "flags": 0,
+    "format": "pcm8k",
+    "data": "<base64>"
+  }
+  ```
+  On uplink, only `type`, `format` and `data` are required. Binary frames are
+  rejected on `sipstage.v1.json` connections.

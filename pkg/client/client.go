@@ -5,7 +5,6 @@ package client
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -23,6 +22,7 @@ type Client struct {
 	token     string
 	log       *slog.Logger
 	reconnect bool
+	proto     protocol.Factory
 }
 
 var _ sipstage.Platform = (*Client)(nil)
@@ -40,10 +40,26 @@ func WithLogger(log *slog.Logger) Option { return func(c *Client) { c.log = log 
 // Resume is up to the caller.
 func WithReconnect(enabled bool) Option { return func(c *Client) { c.reconnect = enabled } }
 
+// WithProtocol selects the wire codec factory used for WebSocket connections
+// (defaults to protocol.NewBinaryV1).
+func WithProtocol(f protocol.Factory) Option {
+	return func(c *Client) {
+		if f != nil {
+			c.proto = f
+		}
+	}
+}
+
 // New returns a client for url (e.g. "ws://host:8080/v1/ws") authenticating
 // with token.
 func New(url, token string, opts ...Option) *Client {
-	c := &Client{url: url, token: token, log: slog.New(slog.DiscardHandler), reconnect: true}
+	c := &Client{
+		url:       url,
+		token:     token,
+		log:       slog.New(slog.DiscardHandler),
+		reconnect: true,
+		proto:     protocol.NewBinaryV1,
+	}
 	for _, o := range opts {
 		o(c)
 	}
@@ -52,16 +68,16 @@ func New(url, token string, opts ...Option) *Client {
 
 // Open implements sipstage.Platform.
 func (c *Client) Open(ctx context.Context, opts sipstage.SessionOptions) (sipstage.Session, error) {
-	return c.start(ctx, protocol.CmdSessionOpen, opts)
+	return c.start(ctx, &protocol.OpenSessionCmd{Options: opts})
 }
 
 // Resume reattaches to a session that was detached by a dropped connection.
 // Events after afterSeq are replayed.
 func (c *Client) Resume(ctx context.Context, sessionID string, afterSeq uint64) (sipstage.Session, error) {
-	return c.start(ctx, protocol.CmdSessionResume, protocol.SessionResume{SessionID: sessionID, AfterSeq: afterSeq})
+	return c.start(ctx, &protocol.ResumeSessionCmd{SessionID: sessionID, AfterSeq: afterSeq})
 }
 
-func (c *Client) start(ctx context.Context, cmd string, params any) (*session, error) {
+func (c *Client) start(ctx context.Context, cmd protocol.Command) (*session, error) {
 	s := newSession(c)
 	conn, err := c.dial(s)
 	if err != nil {
@@ -70,14 +86,14 @@ func (c *Client) start(ctx context.Context, cmd string, params any) (*session, e
 	s.conn.Store(conn)
 	go conn.ReadLoop()
 
-	raw, err := s.do(ctx, cmd, "", params)
+	ack, err := s.do(ctx, cmd)
 	if err != nil {
 		s.abandon(conn)
 		s.end(err)
 		return nil, err
 	}
 	var info protocol.SessionInfo
-	if err := json.Unmarshal(raw, &info); err != nil {
+	if err := ack.DecodeResult(&info); err != nil {
 		s.abandon(conn)
 		s.end(err)
 		return nil, fmt.Errorf("client: decode session info: %w", err)
@@ -87,7 +103,7 @@ func (c *Client) start(ctx context.Context, cmd string, params any) (*session, e
 	if info.MediaCallID != "" {
 		s.adoptMediaCall(info.MediaCallID, stateAnswered)
 	}
-	c.log.InfoContext(ctx, "session attached", "session_id", s.id, "command", cmd)
+	c.log.InfoContext(ctx, "session attached", "session_id", s.id, "command", cmd.CommandName(), "protocol", s.codec.Subprotocol())
 	return s, nil
 }
 
@@ -95,7 +111,7 @@ func (c *Client) start(ctx context.Context, cmd string, params any) (*session, e
 func (c *Client) dial(s *session) (*gws.Conn, error) {
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+c.token)
-	header.Set("Sec-WebSocket-Protocol", protocol.Subprotocol)
+	header.Set("Sec-WebSocket-Protocol", s.codec.Subprotocol())
 	conn, resp, err := gws.NewClient(s, &gws.ClientOption{
 		Addr:             c.url,
 		RequestHeader:    header,

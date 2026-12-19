@@ -8,25 +8,41 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/wnnce/sipstage/pkg/audio"
 	"github.com/wnnce/sipstage/pkg/sipstage"
 )
 
-func TestFrameRoundTrip(t *testing.T) {
-	f := Frame{Type: TypeCommand, Encoding: EncodingJSON, Payload: []byte(`{"id":"1"}`)}
-	raw := f.Marshal()
-	assert.Equal(t, []byte{'S', 'P', 0x02, 0x01, 0, 0, 0, 10}, raw[:HeaderSize])
-	got, err := Decode(raw)
-	require.NoError(t, err)
-	assert.Equal(t, f, got)
+type captureWriter struct {
+	op   Opcode
+	data []byte
 }
 
-func TestDecodeRejectsBadFrames(t *testing.T) {
-	_, err := Decode([]byte{'S', 'P'})
-	assert.ErrorIs(t, err, ErrShortFrame)
-	_, err = Decode([]byte{'V', 'C', 1, 0, 0, 0, 0, 0})
-	assert.ErrorIs(t, err, ErrBadMagic)
-	_, err = Decode([]byte{'S', 'P', 1, 0, 0, 0, 0, 5, 1})
-	assert.ErrorIs(t, err, ErrSizeMismatch)
+func (w *captureWriter) Write(p Packet) error {
+	w.op = p.Op
+	w.data = w.data[:0]
+	w.data = append(w.data, p.Head[:p.HeadLen]...)
+	w.data = append(w.data, p.Body...)
+	return nil
+}
+
+func allCodecs() []Codec {
+	return []Codec{NewBinaryV1(), NewJSONV1()}
+}
+
+func TestRegistry(t *testing.T) {
+	r := DefaultRegistry()
+	assert.Equal(t, []string{SubprotocolBinaryV1, SubprotocolJSONV1}, r.Subprotocols())
+
+	c, ok := r.New(SubprotocolBinaryV1)
+	require.True(t, ok)
+	assert.Equal(t, SubprotocolBinaryV1, c.Subprotocol())
+
+	c, ok = r.New(SubprotocolJSONV1)
+	require.True(t, ok)
+	assert.Equal(t, SubprotocolJSONV1, c.Subprotocol())
+
+	_, ok = r.New("sipstage.v99")
+	assert.False(t, ok)
 }
 
 func TestAudioRoundTrip(t *testing.T) {
@@ -34,128 +50,297 @@ func TestAudioRoundTrip(t *testing.T) {
 		At: 1830 * time.Millisecond, RTPTimestamp: 160, Seq: 65535,
 		Flags: sipstage.FlagGap | sipstage.FlagMarker, Format: sipstage.AudioPCMA, Data: []byte{1, 2, 3},
 	}
-	f, err := AudioFrame(in)
-	require.NoError(t, err)
-	assert.Len(t, f.Payload, AudioHeaderSize+3)
-	decoded, err := Decode(f.Marshal())
-	require.NoError(t, err)
-	out, err := DecodeAudio(decoded.Payload)
-	require.NoError(t, err)
-	assert.Equal(t, in, out)
+	for _, c := range allCodecs() {
+		t.Run(c.Subprotocol(), func(t *testing.T) {
+			var w captureWriter
+			require.NoError(t, c.WriteAudio(&w, in))
 
-	_, err = AudioFrame(sipstage.AudioFrame{Format: "opus"})
-	assert.ErrorIs(t, err, ErrUnknownFormat)
-	_, err = DecodeAudio(make([]byte, 4))
-	assert.ErrorIs(t, err, ErrShortAudio)
+			cmsg, err := c.DecodeClient(w.op, w.data)
+			require.NoError(t, err)
+			assert.Equal(t, AudioMessage{Frame: in}, cmsg)
+
+			smsg, err := c.DecodeServer(w.op, w.data)
+			require.NoError(t, err)
+			assert.Equal(t, AudioMessage{Frame: in}, smsg)
+
+			assert.ErrorIs(t, c.WriteAudio(&w, sipstage.AudioFrame{Format: "opus"}), ErrUnknownFormat)
+		})
+	}
 }
 
-func TestEventRoundTrip(t *testing.T) {
-	in := &sipstage.CallEnded{
+func TestCommandRoundTrip(t *testing.T) {
+	speechCfg := audio.DefaultSpeechConfig()
+	cmds := []Command{
+		&OpenSessionCmd{CommandHeader: CommandHeader{ID: "1"}, Options: sipstage.SessionOptions{Audio: sipstage.AudioPCM16k}},
+		&ResumeSessionCmd{CommandHeader: CommandHeader{ID: "2"}, SessionID: "s_1", AfterSeq: 42},
+		&CloseSessionCmd{CommandHeader: CommandHeader{ID: "3"}},
+		&ReserveNumberCmd{CommandHeader: CommandHeader{ID: "4"}, Request: sipstage.ReserveRequest{Number: "9001", MaxCalls: 2}},
+		&ReleaseNumberCmd{CommandHeader: CommandHeader{ID: "5"}, Number: "9001"},
+		&DialCallCmd{CommandHeader: CommandHeader{ID: "6"}, Request: sipstage.DialRequest{Target: "sip:100@example.com"}},
+		&RingCallCmd{CommandHeader: CommandHeader{ID: "7", CallID: "c_1"}, Headers: []sipstage.Header{{Name: "X-A", Value: "1"}}},
+		&EarlyMediaCallCmd{CommandHeader: CommandHeader{ID: "8", CallID: "c_1"}},
+		&AnswerCallCmd{CommandHeader: CommandHeader{ID: "9", CallID: "c_1"}},
+		&RejectCallCmd{CommandHeader: CommandHeader{ID: "10", CallID: "c_1"}, Code: 486, Reason: "Busy"},
+		&HangupCallCmd{CommandHeader: CommandHeader{ID: "11", CallID: "c_1"}},
+		&MarkMediaCmd{CommandHeader: CommandHeader{ID: "12", CallID: "c_1"}, Name: "m1"},
+		&ClearMediaCmd{CommandHeader: CommandHeader{ID: "13", CallID: "c_1"}},
+		&PlayMediaCmd{CommandHeader: CommandHeader{ID: "14", CallID: "c_1"}, Request: sipstage.PlayRequest{AssetID: "a_1", Loop: true}},
+		&DetectSpeechCmd{CommandHeader: CommandHeader{ID: "15", CallID: "c_1"}, Config: &speechCfg},
+		&StartRecordingCmd{CommandHeader: CommandHeader{ID: "16", CallID: "c_1"}, Request: sipstage.RecordRequest{Retention: time.Hour}},
+		&StopRecordingCmd{CommandHeader: CommandHeader{ID: "17", CallID: "c_1"}},
+		&SendDTMFCmd{CommandHeader: CommandHeader{ID: "18", CallID: "c_1"}, Request: sipstage.DTMFRequest{Digits: "123#"}},
+	}
+	for _, c := range allCodecs() {
+		t.Run(c.Subprotocol(), func(t *testing.T) {
+			var w captureWriter
+			for _, in := range cmds {
+				require.NoError(t, c.WriteCommand(&w, in), in.CommandName())
+				got, err := c.DecodeClient(w.op, w.data)
+				require.NoError(t, err, in.CommandName())
+				assert.Equal(t, in, got, in.CommandName())
+			}
+		})
+	}
+}
+
+func TestEventAckErrorRoundTrip(t *testing.T) {
+	ev := &sipstage.CallEnded{
 		EventHeader: sipstage.EventHeader{Seq: 9, At: 2 * time.Second, CallID: "c_1"},
 		Cause:       sipstage.CauseRemoteHangup,
 		Duration:    time.Second,
 		Stats:       sipstage.RTPStats{RxPackets: 50},
 	}
-	f, err := EventFrame(in)
-	require.NoError(t, err)
+	for _, c := range allCodecs() {
+		t.Run(c.Subprotocol(), func(t *testing.T) {
+			var w captureWriter
+			require.NoError(t, c.WriteEvent(&w, ev))
+			msg, err := c.DecodeServer(w.op, w.data)
+			require.NoError(t, err)
+			assert.Equal(t, EventMessage{Event: ev}, msg)
 
-	var generic map[string]any
-	require.NoError(t, json.Unmarshal(f.Payload, &generic))
-	assert.Equal(t, "call.ended", generic["type"])
-	assert.InDelta(t, 2e9, generic["ts_ns"], 0)
+			require.NoError(t, c.WriteAck(&w, "7", SessionInfo{SessionID: "s_1"}))
+			msg, err = c.DecodeServer(w.op, w.data)
+			require.NoError(t, err)
+			ack, ok := msg.(AckMessage)
+			require.True(t, ok)
+			assert.Equal(t, "7", ack.ID)
+			var info SessionInfo
+			require.NoError(t, ack.DecodeResult(&info))
+			assert.Equal(t, "s_1", info.SessionID)
 
-	ack, out, err := DecodeEventPayload(f.Payload)
-	require.NoError(t, err)
-	assert.Nil(t, ack)
-	assert.Equal(t, in, out)
+			require.NoError(t, c.WriteError(&w, "8", sipstage.ErrNumberInUse))
+			msg, err = c.DecodeServer(w.op, w.data)
+			require.NoError(t, err)
+			em, ok := msg.(ErrorMessage)
+			require.True(t, ok)
+			assert.Equal(t, "8", em.ID)
+			assert.ErrorIs(t, em.Err(), sipstage.ErrNumberInUse)
+		})
+	}
 }
 
 func TestKindDependsOnFields(t *testing.T) {
+	c := NewBinaryV1()
+	var w captureWriter
 	for _, e := range []sipstage.Event{
 		&sipstage.SIPMessage{Direction: "tx", Message: "BYE"},
 		&sipstage.MediaSpeech{Start: true},
 		&sipstage.MediaFirstPacket{Direction: "tx"},
 	} {
-		f, err := EventFrame(e)
+		require.NoError(t, c.WriteEvent(&w, e))
+		msg, err := c.DecodeServer(w.op, w.data)
 		require.NoError(t, err)
-		_, out, err := DecodeEventPayload(f.Payload)
-		require.NoError(t, err)
-		assert.Equal(t, e.Kind(), out.Kind())
-		assert.Equal(t, e, out)
+		got := msg.(EventMessage).Event
+		assert.Equal(t, e.Kind(), got.Kind())
+		assert.Equal(t, e, got)
 	}
 }
 
-func TestAckAndError(t *testing.T) {
-	f, err := AckFrame("7", SessionInfo{SessionID: "s_1"})
-	require.NoError(t, err)
-	ack, ev, err := DecodeEventPayload(f.Payload)
-	require.NoError(t, err)
-	require.NotNil(t, ack)
-	assert.Nil(t, ev)
-	assert.Equal(t, "7", ack.ID)
-	var info SessionInfo
-	require.NoError(t, json.Unmarshal(ack.Result, &info))
-	assert.Equal(t, "s_1", info.SessionID)
-
-	ef := ErrorFrame("8", sipstage.ErrNumberInUse)
-	var wire Error
-	require.NoError(t, json.Unmarshal(ef.Payload, &wire))
-	assert.Equal(t, "8", wire.ID)
-	assert.ErrorIs(t, wire.Err(), sipstage.ErrNumberInUse)
+func TestBinaryFrameValidation(t *testing.T) {
+	c := NewBinaryV1()
+	_, err := c.DecodeClient(OpcodeText, []byte("{}"))
+	assert.ErrorIs(t, err, ErrUnexpectedOp)
+	_, err = c.DecodeServer(OpcodeBinary, []byte{'S', 'P'})
+	assert.ErrorIs(t, err, ErrShortFrame)
+	_, err = c.DecodeServer(OpcodeBinary, []byte{'V', 'C', 1, 0, 0, 0, 0, 0})
+	assert.ErrorIs(t, err, ErrBadMagic)
+	_, err = c.DecodeServer(OpcodeBinary, []byte{'S', 'P', 1, 0, 0, 0, 0, 5, 1})
+	assert.ErrorIs(t, err, ErrSizeMismatch)
+	_, err = c.DecodeServer(OpcodeBinary, []byte{'S', 'P', 0x01, 0x00, 0, 0, 0, 4, 1, 2, 3, 4})
+	assert.ErrorIs(t, err, ErrShortAudio)
+	_, err = c.DecodeServer(OpcodeBinary, []byte{'S', 'P', 0x01, 0x01, 0, 0, 0, 0})
+	assert.ErrorIs(t, err, ErrBadEncoding)
 }
 
-func TestDecodeParams(t *testing.T) {
-	var r CallReject
-	require.NoError(t, DecodeParams(Command{Type: CmdCallReject, Params: json.RawMessage(`{"code":486}`)}, &r))
-	assert.Equal(t, 486, r.Code)
-	require.NoError(t, DecodeParams(Command{Type: CmdCallHangup}, &r))
-	err := DecodeParams(Command{Type: CmdCallReject, Params: json.RawMessage(`{"code":"x"}`)}, &r)
+func TestJSONValidation(t *testing.T) {
+	c := NewJSONV1()
+	_, err := c.DecodeClient(OpcodeBinary, []byte("{}"))
+	assert.ErrorIs(t, err, ErrUnexpectedOp)
+	_, err = c.DecodeClient(OpcodeText, []byte(`{"type":"nope"}`))
+	assert.ErrorIs(t, err, ErrUnknownCommand)
+	_, err = c.DecodeClient(OpcodeText, []byte(`{"type":"call.reject","params":{"code":"x"}}`))
 	assert.ErrorIs(t, err, sipstage.ErrInvalidArgument)
-}
-
-func TestUnknownEvent(t *testing.T) {
-	_, _, err := DecodeEventPayload([]byte(`{"type":"nope"}`))
+	_, err = c.DecodeClient(OpcodeText, []byte(`{"type":"media.audio","format":"opus","data":""}`))
+	assert.ErrorIs(t, err, ErrUnknownFormat)
+	_, err = c.DecodeClient(OpcodeText, []byte(`{"type":"media.audio","format":"pcm8k","data":"!!!"}`))
+	assert.ErrorIs(t, err, sipstage.ErrInvalidArgument)
+	_, err = c.DecodeServer(OpcodeText, []byte(`{"type":"nope"}`))
 	assert.Error(t, err)
 }
 
+func TestMarshalEventJSON(t *testing.T) {
+	in := &sipstage.CallEnded{
+		EventHeader: sipstage.EventHeader{Seq: 9, At: 2 * time.Second, CallID: "c_1"},
+		Cause:       sipstage.CauseRemoteHangup,
+	}
+	raw, err := MarshalEventJSON(in)
+	require.NoError(t, err)
+	var generic map[string]any
+	require.NoError(t, json.Unmarshal(raw, &generic))
+	assert.Equal(t, "call.ended", generic["type"])
+	assert.InDelta(t, 2e9, generic["ts_ns"], 0)
+}
+
 func FuzzDecode(f *testing.F) {
-	audio, _ := AudioFrame(sipstage.AudioFrame{Format: sipstage.AudioPCM8k, Data: []byte{1, 2}})
-	f.Add(audio.Marshal())
-	f.Add(Frame{Type: TypeEvent, Encoding: EncodingJSON, Payload: []byte(`{"type":"call.ended","seq":1}`)}.Marshal())
+	var w captureWriter
+	bin, js := NewBinaryV1(), NewJSONV1()
+	_ = bin.WriteAudio(&w, sipstage.AudioFrame{Format: sipstage.AudioPCM8k, Data: []byte{1, 2}})
+	f.Add(w.data)
+	_ = bin.WriteEvent(&w, &sipstage.CallEnded{EventHeader: sipstage.EventHeader{Seq: 1}})
+	f.Add(w.data)
+	_ = js.WriteAudio(&w, sipstage.AudioFrame{Format: sipstage.AudioPCM8k, Data: []byte{1, 2}})
+	f.Add(w.data)
+	_ = js.WriteCommand(&w, &RejectCallCmd{CommandHeader: CommandHeader{ID: "1"}, Code: 486})
+	f.Add(w.data)
 	f.Add([]byte("SP"))
+
 	f.Fuzz(func(t *testing.T, b []byte) {
-		fr, err := Decode(b)
-		if err != nil {
-			return
-		}
-		switch fr.Type {
-		case TypeAudio:
-			if a, err := DecodeAudio(fr.Payload); err == nil {
-				back, err := AudioFrame(a)
-				require.NoError(t, err)
-				assert.Equal(t, fr.Payload, back.Payload)
+		if msg, err := bin.DecodeClient(OpcodeBinary, b); err == nil {
+			if am, ok := msg.(AudioMessage); ok {
+				var out captureWriter
+				require.NoError(t, bin.WriteAudio(&out, am.Frame))
+				assert.Equal(t, b, out.data)
 			}
-		case TypeEvent:
-			_, _, _ = DecodeEventPayload(fr.Payload)
-		case TypeCommand:
-			var c Command
-			_ = json.Unmarshal(fr.Payload, &c)
 		}
+		_, _ = bin.DecodeServer(OpcodeBinary, b)
+		_, _ = js.DecodeClient(OpcodeText, b)
+		_, _ = js.DecodeServer(OpcodeText, b)
 	})
 }
 
-// The prefix followed by the data is the encoded frame.
-func TestAudioPrefix(t *testing.T) {
-	f := sipstage.AudioFrame{At: 1500 * time.Millisecond, RTPTimestamp: 160, Seq: 7, Flags: sipstage.FlagGap, Format: sipstage.AudioPCMA, Data: []byte{1, 2, 3}}
-	prefix, err := AudioPrefix(f)
-	require.NoError(t, err)
-	whole, err := AudioFrame(f)
-	require.NoError(t, err)
-	assert.Equal(t, whole.Marshal(), append(prefix[:], f.Data...))
+type discardWriter struct{}
 
-	decoded, err := Decode(whole.Marshal())
-	require.NoError(t, err)
-	back, err := DecodeAudio(decoded.Payload)
-	require.NoError(t, err)
-	assert.Equal(t, f, back)
+func (discardWriter) Write(Packet) error { return nil }
+
+func BenchmarkCodecWriteAudio(b *testing.B) {
+	frames := []struct {
+		name  string
+		frame sipstage.AudioFrame
+	}{
+		{"PCMA_160B", sipstage.AudioFrame{At: 1500 * time.Millisecond, RTPTimestamp: 160, Seq: 7, Format: sipstage.AudioPCMA, Data: make([]byte, 160)}},
+		{"PCM8k_320B", sipstage.AudioFrame{At: 1500 * time.Millisecond, RTPTimestamp: 160, Seq: 7, Format: sipstage.AudioPCM8k, Data: make([]byte, 320)}},
+		{"PCM16k_640B", sipstage.AudioFrame{At: 1500 * time.Millisecond, RTPTimestamp: 320, Seq: 7, Format: sipstage.AudioPCM16k, Data: make([]byte, 640)}},
+	}
+	for _, c := range allCodecs() {
+		for _, tc := range frames {
+			b.Run(c.Subprotocol()+"/"+tc.name, func(b *testing.B) {
+				var w captureWriter
+				_ = c.WriteAudio(&w, tc.frame)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					if err := c.WriteAudio(discardWriter{}, tc.frame); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.ReportMetric(float64(len(w.data)), "wire_B")
+			})
+		}
+	}
+}
+
+func BenchmarkCodecDecodeAudio(b *testing.B) {
+	frames := []struct {
+		name  string
+		frame sipstage.AudioFrame
+	}{
+		{"PCMA_160B", sipstage.AudioFrame{At: 1500 * time.Millisecond, RTPTimestamp: 160, Seq: 7, Format: sipstage.AudioPCMA, Data: make([]byte, 160)}},
+		{"PCM8k_320B", sipstage.AudioFrame{At: 1500 * time.Millisecond, RTPTimestamp: 160, Seq: 7, Format: sipstage.AudioPCM8k, Data: make([]byte, 320)}},
+		{"PCM16k_640B", sipstage.AudioFrame{At: 1500 * time.Millisecond, RTPTimestamp: 320, Seq: 7, Format: sipstage.AudioPCM16k, Data: make([]byte, 640)}},
+	}
+	for _, c := range allCodecs() {
+		for _, tc := range frames {
+			b.Run(c.Subprotocol()+"/"+tc.name, func(b *testing.B) {
+				var w captureWriter
+				require.NoError(b, c.WriteAudio(&w, tc.frame))
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					if _, err := c.DecodeClient(w.op, w.data); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.ReportMetric(float64(len(w.data)), "wire_B")
+			})
+		}
+	}
+}
+
+func BenchmarkCodecEvent(b *testing.B) {
+	ev := &sipstage.CallEnded{
+		EventHeader: sipstage.EventHeader{Seq: 9, At: 2 * time.Second, CallID: "c_1"},
+		Cause:       sipstage.CauseRemoteHangup,
+		Duration:    time.Second,
+		Stats:       sipstage.RTPStats{RxPackets: 50, TxPackets: 50, RxJitterMs: 1.5},
+	}
+	for _, c := range allCodecs() {
+		var w captureWriter
+		require.NoError(b, c.WriteEvent(&w, ev))
+		b.Run("Write/"+c.Subprotocol(), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := c.WriteEvent(discardWriter{}, ev); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(len(w.data)), "wire_B")
+		})
+		b.Run("Decode/"+c.Subprotocol(), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := c.DecodeServer(w.op, w.data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCodecCommand(b *testing.B) {
+	cmd := &MarkMediaCmd{CommandHeader: CommandHeader{ID: "42", CallID: "c_1"}, Name: "prompt_done"}
+	for _, c := range allCodecs() {
+		var w captureWriter
+		require.NoError(b, c.WriteCommand(&w, cmd))
+		b.Run("Write/"+c.Subprotocol(), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := c.WriteCommand(discardWriter{}, cmd); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(len(w.data)), "wire_B")
+		})
+		b.Run("Decode/"+c.Subprotocol(), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := c.DecodeClient(w.op, w.data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/wnnce/sipstage/internal/siptest"
 	"github.com/wnnce/sipstage/pkg/audio"
 	"github.com/wnnce/sipstage/pkg/client"
+	"github.com/wnnce/sipstage/pkg/protocol"
 	"github.com/wnnce/sipstage/pkg/sipstage"
 )
 
@@ -467,4 +468,59 @@ func TestRemoteDial(t *testing.T) {
 	ended := callerEvents.waitFor(t, sipstage.KindCallEnded).(*sipstage.CallEnded)
 	assert.Equal(t, sipstage.CauseLocalHangup, ended.Cause)
 	assert.Equal(t, sipstage.CauseRemoteHangup, calleeEvents.waitFor(t, sipstage.KindCallEnded).(*sipstage.CallEnded).Cause)
+}
+
+// Different clients can connect to the same server with different codecs
+// concurrently (binary sipstage.v1 and text sipstage.v1.json), and a detached
+// session can be resumed across codecs.
+func TestMixedProtocolsAndCrossProtocolResume(t *testing.T) {
+	p := startServer(t)
+
+	binClient := client.New(p.ws, token, client.WithProtocol(protocol.NewBinaryV1), client.WithReconnect(false))
+	jsonClient := client.New(p.ws, token, client.WithProtocol(protocol.NewJSONV1), client.WithReconnect(false))
+
+	callee, err := binClient.Open(t.Context(), sipstage.SessionOptions{
+		Audio:         sipstage.AudioPCM8k,
+		DetachTimeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+	calleeEvents := record(callee)
+	r, err := callee.Reserve(t.Context(), sipstage.ReserveRequest{})
+	require.NoError(t, err)
+
+	caller, err := jsonClient.Open(t.Context(), sipstage.SessionOptions{Audio: sipstage.AudioPCM8k})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = caller.Close() })
+	callerEvents := record(caller)
+
+	out, err := caller.Dial(t.Context(), sipstage.DialRequest{Target: "sip:" + r.Number + "@" + p.srv.SIP.Addr(sipstage.TransportUDP).String()})
+	require.NoError(t, err)
+
+	incoming := calleeEvents.waitFor(t, sipstage.KindCallIncoming)
+	in, _ := callee.Call(incoming.Header().CallID)
+	require.NoError(t, in.Answer(t.Context()))
+	callerEvents.waitFor(t, sipstage.KindCallAnswered)
+
+	// Two-way audio across binary callee and JSON+base64 caller.
+	tone := audio.EncodePCM16LE(nil, audio.Tone(440, 200*time.Millisecond, audio.Rate8k, 8000))
+	require.NoError(t, out.SendAudio(t.Context(), sipstage.AudioFrame{Format: sipstage.AudioPCM8k, Data: tone}))
+	f := <-in.Audio()
+	assert.Equal(t, sipstage.AudioPCM8k, f.Format)
+	f.Release()
+
+	// Detach the binary callee session, then resume it using the JSON codec.
+	sessionID := callee.ID()
+	afterSeq := calleeEvents.last()
+	client.DropConnection(callee)
+	<-callee.Done()
+
+	resumed, err := jsonClient.Resume(t.Context(), sessionID, afterSeq)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resumed.Close() })
+	resumedEvents := record(resumed)
+
+	require.NoError(t, out.Hangup(t.Context()))
+	<-out.Done()
+	ended := resumedEvents.waitFor(t, sipstage.KindCallEnded).(*sipstage.CallEnded)
+	assert.Equal(t, sipstage.CauseRemoteHangup, ended.Cause)
 }
