@@ -84,7 +84,7 @@ func listenTCP(ctx context.Context, s *Server, cfg TransportConfig) (socket, err
 }
 
 func listenTLS(ctx context.Context, s *Server, cfg TransportConfig) (socket, error) {
-	conf, err := cfg.serverTLS()
+	conf, err := cfg.serverTLS(s.log)
 	if err != nil {
 		return socket{}, err
 	}

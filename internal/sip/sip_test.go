@@ -2,9 +2,11 @@ package sip
 
 import (
 	"context"
+	"crypto/tls"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -219,4 +221,41 @@ func TestParseDTMF(t *testing.T) {
 		_, _, err := parseDTMF(contentDTMFRelay, []byte(body))
 		assert.Error(t, err, body)
 	}
+}
+
+func TestTLSCertHotReload(t *testing.T) {
+	first := siptest.NewTLS(t)
+	second := siptest.NewTLS(t)
+
+	cfg := TransportConfig{Transport: sipstage.TransportTLS, Listen: "127.0.0.1:0", CertFile: first.CertFile, KeyFile: first.KeyFile}
+	tlsConf, err := cfg.serverTLS(slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	require.NotNil(t, tlsConf.GetCertificate)
+
+	got1, err := tlsConf.GetCertificate(&tls.ClientHelloInfo{})
+	require.NoError(t, err)
+	require.Equal(t, first.Server.Certificates[0].Certificate[0], got1.Certificate[0])
+
+	// Replace cert and key files on disk and bump mtime.
+	cert2, err := os.ReadFile(second.CertFile)
+	require.NoError(t, err)
+	key2, err := os.ReadFile(second.KeyFile)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(first.CertFile, cert2, 0o600))
+	require.NoError(t, os.WriteFile(first.KeyFile, key2, 0o600))
+	future := time.Now().Add(2 * time.Second)
+	require.NoError(t, os.Chtimes(first.CertFile, future, future))
+	require.NoError(t, os.Chtimes(first.KeyFile, future, future))
+
+	got2, err := tlsConf.GetCertificate(&tls.ClientHelloInfo{})
+	require.NoError(t, err)
+	assert.Equal(t, second.Server.Certificates[0].Certificate[0], got2.Certificate[0], "new certificate is loaded without restart")
+
+	// Corrupting the file keeps the last valid certificate instead of breaking handshakes.
+	require.NoError(t, os.WriteFile(first.CertFile, []byte("not pem"), 0o600))
+	later := future.Add(2 * time.Second)
+	require.NoError(t, os.Chtimes(first.CertFile, later, later))
+	got3, err := tlsConf.GetCertificate(&tls.ClientHelloInfo{})
+	require.NoError(t, err)
+	assert.Equal(t, second.Server.Certificates[0].Certificate[0], got3.Certificate[0], "invalid reload retains previous certificate")
 }

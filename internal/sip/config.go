@@ -6,8 +6,11 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/wnnce/sipstage/pkg/sipstage"
 )
@@ -109,13 +112,78 @@ func (t TransportConfig) validate() error {
 	return nil
 }
 
-// serverTLS loads the certificate presented to TLS clients.
-func (t TransportConfig) serverTLS() (*tls.Config, error) {
-	cert, err := tls.LoadX509KeyPair(t.CertFile, t.KeyFile)
-	if err != nil {
+// certReloader serves a TLS certificate from disk and reloads it on demand
+// whenever the cert or key file changes, keeping the last valid certificate
+// if a reload fails.
+type certReloader struct {
+	certFile string
+	keyFile  string
+	log      *slog.Logger
+
+	mu       sync.Mutex
+	cert     *tls.Certificate
+	certMod  time.Time
+	keyMod   time.Time
+	certSize int64
+	keySize  int64
+}
+
+func newCertReloader(certFile, keyFile string, log *slog.Logger) (*certReloader, error) {
+	r := &certReloader{certFile: certFile, keyFile: keyFile, log: log}
+	if err := r.reload(); err != nil {
 		return nil, fmt.Errorf("sip: load tls certificate: %w", err)
 	}
-	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil
+	return r, nil
+}
+
+func (r *certReloader) reload() error {
+	ci, err := os.Stat(r.certFile)
+	if err != nil {
+		return err
+	}
+	ki, err := os.Stat(r.keyFile)
+	if err != nil {
+		return err
+	}
+	if r.cert != nil &&
+		ci.ModTime().Equal(r.certMod) && ci.Size() == r.certSize &&
+		ki.ModTime().Equal(r.keyMod) && ki.Size() == r.keySize {
+		return nil
+	}
+	pair, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if err != nil {
+		return err
+	}
+	r.cert = &pair
+	r.certMod, r.certSize = ci.ModTime(), ci.Size()
+	r.keyMod, r.keySize = ki.ModTime(), ki.Size()
+	return nil
+}
+
+func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prev := r.cert
+	if err := r.reload(); err != nil {
+		if r.log != nil {
+			r.log.Warn("tls certificate reload failed, keeping previous certificate", "err", err)
+		}
+		return prev, nil
+	}
+	if r.cert != prev && r.log != nil {
+		r.log.Info("tls certificate reloaded", "cert_file", r.certFile)
+	}
+	return r.cert, nil
+}
+
+// serverTLS loads the certificate presented to TLS clients and hot-reloads it
+// when the files on disk change.
+func (t TransportConfig) serverTLS(log *slog.Logger) (*tls.Config, error) {
+	reloader, err := newCertReloader(t.CertFile, t.KeyFile, log)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{GetCertificate: reloader.get, MinVersion: tls.VersionTLS12}, nil
 }
 
 // clientTLS is used when dialing TLS servers.
