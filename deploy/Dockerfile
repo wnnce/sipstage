@@ -3,8 +3,9 @@
 FROM golang:1.27-alpine AS build
 ARG VERSION=dev
 ARG COMMIT=
+ARG GOEXPERIMENT=
 ARG GOPROXY=https://proxy.golang.org,direct
-ENV GOPROXY=${GOPROXY} CGO_ENABLED=0
+ENV GOPROXY=${GOPROXY} CGO_ENABLED=0 GOEXPERIMENT=${GOEXPERIMENT}
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

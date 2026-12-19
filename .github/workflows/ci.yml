@@ -22,10 +22,18 @@ jobs:
           go-version-file: go.mod
       - name: vet
         run: go vet ./...
+      - name: vet (simd)
+        env:
+          GOEXPERIMENT: simd
+        run: go vet ./...
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v8
         with:
           version: v2.15.0
+      - name: golangci-lint (simd)
+        env:
+          GOEXPERIMENT: simd
+        run: golangci-lint run ./...
 
   test:
     needs: lint
@@ -37,3 +45,15 @@ jobs:
           go-version-file: go.mod
       - name: test
         run: go test -race -count=1 ./...
+      - name: test (simd)
+        env:
+          GOEXPERIMENT: simd
+        run: go test -race -count=1 ./pkg/audio ./internal/media ./pkg/sipstage/local
+      - name: build static binaries
+        run: CGO_ENABLED=0 go build ./cmd/...
+      - name: build static binaries (simd)
+        env:
+          GOEXPERIMENT: simd
+        run: CGO_ENABLED=0 go build ./cmd/...
+      - name: fuzz protocol
+        run: go test -run='^$' -fuzz=Fuzz -fuzztime=5s ./pkg/protocol/
