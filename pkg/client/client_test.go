@@ -524,3 +524,151 @@ func TestMixedProtocolsAndCrossProtocolResume(t *testing.T) {
 	ended := resumedEvents.waitFor(t, sipstage.KindCallEnded).(*sipstage.CallEnded)
 	assert.Equal(t, sipstage.CauseRemoteHangup, ended.Cause)
 }
+
+// General SIP call control primitives: hold/unhold, refer, arbitrary in-dialog
+// request/respond, digest challenge, and ignore.
+func TestSIPCallControlPrimitives(t *testing.T) {
+	p := startServer(t)
+	c := client.New(p.ws, token, client.WithProtocol(protocol.NewJSONV1))
+
+	callee, err := c.Open(t.Context(), sipstage.SessionOptions{Audio: sipstage.AudioNone})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = callee.Close() })
+	calleeEvents := record(callee)
+	r, err := callee.Reserve(t.Context(), sipstage.ReserveRequest{})
+	require.NoError(t, err)
+
+	caller, err := c.Open(t.Context(), sipstage.SessionOptions{Audio: sipstage.AudioNone})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = caller.Close() })
+	callerEvents := record(caller)
+	target := "sip:" + r.Number + "@" + p.srv.SIP.Addr(sipstage.TransportUDP).String()
+
+	// 1. Challenge (401): callee challenges, caller receives 401 rejection.
+	t.Run("challenge", func(t *testing.T) {
+		out, err := caller.Dial(t.Context(), sipstage.DialRequest{Target: target})
+		require.NoError(t, err)
+		inc := calleeEvents.waitFor(t, sipstage.KindCallIncoming)
+		in, _ := callee.Call(inc.Header().CallID)
+		require.NoError(t, in.Challenge(t.Context(), sipstage.ChallengeRequest{Realm: "example.com"}))
+		<-out.Done()
+		ended := callerEvents.waitFor(t, sipstage.KindCallEnded).(*sipstage.CallEnded)
+		assert.Equal(t, 401, ended.Code)
+	})
+
+	// 2. Ignore: callee ignores, stays open past unattended timeout until caller hangs up (CANCEL).
+	t.Run("ignore", func(t *testing.T) {
+		s2, err := c.Open(t.Context(), sipstage.SessionOptions{
+			Audio:      sipstage.AudioNone,
+			Unattended: sipstage.UnattendedPolicy{After: 80 * time.Millisecond, Code: 486},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = s2.Close() })
+		ev2 := record(s2)
+		r2, err := s2.Reserve(t.Context(), sipstage.ReserveRequest{})
+		require.NoError(t, err)
+
+		out, err := caller.Dial(t.Context(), sipstage.DialRequest{
+			Target: "sip:" + r2.Number + "@" + p.srv.SIP.Addr(sipstage.TransportUDP).String(),
+		})
+		require.NoError(t, err)
+		inc := ev2.waitFor(t, sipstage.KindCallIncoming)
+		in, _ := s2.Call(inc.Header().CallID)
+		require.NoError(t, in.Ignore(t.Context()))
+
+		time.Sleep(150 * time.Millisecond)
+		assert.Equal(t, sipstage.StateIncoming, in.State(), "ignored call was not rejected by unattended policy")
+
+		require.NoError(t, out.Hangup(t.Context()))
+		<-out.Done()
+		ended := ev2.waitFor(t, sipstage.KindCallEnded).(*sipstage.CallEnded)
+		assert.Equal(t, sipstage.CauseRemoteCancel, ended.Cause)
+	})
+
+	// 3. Established dialog primitives: Hold, Unhold, Refer, Request/Respond.
+	t.Run("in-dialog", func(t *testing.T) {
+		sCallee, err := c.Open(t.Context(), sipstage.SessionOptions{Audio: sipstage.AudioNone})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sCallee.Close() })
+		evCallee := record(sCallee)
+		r3, err := sCallee.Reserve(t.Context(), sipstage.ReserveRequest{})
+		require.NoError(t, err)
+
+		out, err := caller.Dial(t.Context(), sipstage.DialRequest{
+			Target: "sip:" + r3.Number + "@" + p.srv.SIP.Addr(sipstage.TransportUDP).String(),
+		})
+		require.NoError(t, err)
+		inc := evCallee.waitFor(t, sipstage.KindCallIncoming)
+		in, _ := sCallee.Call(inc.Header().CallID)
+		require.NoError(t, in.Answer(t.Context()))
+		evCallee.waitFor(t, sipstage.KindCallAnswered)
+		require.Eventually(t, func() bool { return out.State() == sipstage.StateAnswered }, 2*time.Second, 5*time.Millisecond)
+
+		// Hold & Unhold
+		require.NoError(t, out.Hold(t.Context()))
+		reoffer := evCallee.waitFor(t, sipstage.KindCallReoffer).(*sipstage.CallReoffer)
+		assert.True(t, reoffer.Accepted)
+		assert.Equal(t, "sendonly", reoffer.Direction)
+
+		require.NoError(t, out.Unhold(t.Context()))
+		require.Eventually(t, func() bool {
+			evCallee.mu.Lock()
+			defer evCallee.mu.Unlock()
+			count := 0
+			for _, e := range evCallee.events {
+				if ro, ok := e.(*sipstage.CallReoffer); ok && ro.Accepted && ro.Direction == "sendrecv" {
+					count++
+				}
+			}
+			return count >= 1
+		}, 2*time.Second, 5*time.Millisecond)
+
+		// Refer
+		require.NoError(t, out.Refer(t.Context(), sipstage.ReferRequest{ReferTo: "sip:agent@example.com"}))
+		refEv := evCallee.waitFor(t, sipstage.KindCallRefer).(*sipstage.CallRefer)
+		assert.Equal(t, "sip:agent@example.com", refEv.ReferTo)
+
+		// Arbitrary in-dialog Request & Respond (MESSAGE)
+		doneReq := make(chan sipstage.SIPResponse, 1)
+		errReq := make(chan error, 1)
+		go func() {
+			resp, err := out.Request(t.Context(), sipstage.SIPRequest{
+				Method:      "MESSAGE",
+				ContentType: "text/plain",
+				Headers:     []sipstage.Header{{Name: "X-Custom", Value: "ping"}},
+				Body:        "hello",
+			})
+			if err != nil {
+				errReq <- err
+				return
+			}
+			doneReq <- resp
+		}()
+
+		reqEv := evCallee.waitFor(t, sipstage.KindCallRequest).(*sipstage.CallRequest)
+		assert.Equal(t, "MESSAGE", reqEv.Method)
+		assert.Equal(t, "hello", reqEv.Body)
+		require.NoError(t, in.Respond(t.Context(), sipstage.SIPRespondRequest{
+			RequestID:   reqEv.RequestID,
+			Code:        200,
+			Reason:      "OK",
+			ContentType: "text/plain",
+			Headers:     []sipstage.Header{{Name: "X-Reply", Value: "pong"}},
+			Body:        "world",
+		}))
+
+		select {
+		case err := <-errReq:
+			t.Fatalf("request failed: %v", err)
+		case resp := <-doneReq:
+			assert.Equal(t, 200, resp.Code)
+			assert.Equal(t, "world", resp.Body)
+			assert.Equal(t, []string{"pong"}, resp.Headers["X-Reply"])
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SIP response")
+		}
+
+		require.NoError(t, out.Hangup(t.Context()))
+		<-out.Done()
+	})
+}

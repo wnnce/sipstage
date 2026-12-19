@@ -52,6 +52,20 @@ func callCommand(c *conn, call sipstage.Call, cmd protocol.Command) (any, error)
 		return nil, call.Answer(c.ctx, m.Headers...)
 	case *protocol.RejectCallCmd:
 		return nil, call.Reject(c.ctx, m.Code, m.Reason, m.Headers...)
+	case *protocol.IgnoreCallCmd:
+		return nil, call.Ignore(c.ctx)
+	case *protocol.ChallengeCallCmd:
+		return nil, call.Challenge(c.ctx, m.Request)
+	case *protocol.HoldCallCmd:
+		return nil, call.Hold(c.ctx)
+	case *protocol.UnholdCallCmd:
+		return nil, call.Unhold(c.ctx)
+	case *protocol.ReferCallCmd:
+		return nil, call.Refer(c.ctx, m.Request)
+	case *protocol.RequestCallCmd:
+		return call.Request(c.ctx, m.Request)
+	case *protocol.RespondCallCmd:
+		return nil, call.Respond(c.ctx, m.Request)
 	case *protocol.HangupCallCmd:
 		return nil, call.Hangup(c.ctx, m.Headers...)
 	case *protocol.MarkMediaCmd:

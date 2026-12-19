@@ -35,6 +35,8 @@ const (
 	KindCallEarlyMedia   = "call.early_media"
 	KindCallAnswered     = "call.answered"
 	KindCallReoffer      = "call.reoffer"
+	KindCallRefer        = "call.refer"
+	KindCallRequest      = "call.request"
 	KindCallEnded        = "call.ended"
 	KindSIPRx            = "sip.rx"
 	KindSIPTx            = "sip.tx"
@@ -125,16 +127,35 @@ type CallAnswered struct {
 }
 
 // CallReoffer reports an SDP offer received inside an established call: a
-// re-INVITE or an UPDATE, usually a session refresh. Only offers that keep
-// the media as negotiated are accepted; others are refused with 488 and the
-// call continues unchanged.
+// re-INVITE or an UPDATE, such as a session refresh or hold/unhold. Offers
+// that keep the negotiated codec, address, profile and SRTP key are accepted;
+// others are refused with 488 and the call continues unchanged.
 type CallReoffer struct {
 	EventHeader
 	// Method is INVITE or UPDATE.
 	Method   string `json:"method"`
 	Accepted bool   `json:"accepted"`
+	// Direction is the offered media direction (sendrecv, sendonly, recvonly, inactive).
+	Direction string `json:"direction,omitempty"`
 	// Reason says why an offer was refused.
 	Reason string `json:"reason,omitempty"`
+}
+
+// CallRefer reports an inbound in-dialog REFER request.
+type CallRefer struct {
+	EventHeader
+	ReferTo string              `json:"refer_to"`
+	Headers map[string][]string `json:"headers,omitempty"`
+}
+
+// CallRequest reports an inbound in-dialog SIP request awaiting Call.Respond.
+type CallRequest struct {
+	EventHeader
+	RequestID   string              `json:"request_id"`
+	Method      string              `json:"method"`
+	Headers     map[string][]string `json:"headers,omitempty"`
+	ContentType string              `json:"content_type,omitempty"`
+	Body        string              `json:"body,omitempty"`
 }
 
 // End causes.
@@ -302,6 +323,12 @@ func (*CallEnded) Kind() string { return KindCallEnded }
 func (*CallReoffer) Kind() string { return KindCallReoffer }
 
 // Kind implements Event.
+func (*CallRefer) Kind() string { return KindCallRefer }
+
+// Kind implements Event.
+func (*CallRequest) Kind() string { return KindCallRequest }
+
+// Kind implements Event.
 func (*MediaMark) Kind() string { return KindMediaMark }
 
 // Kind implements Event.
@@ -374,6 +401,10 @@ func NewEvent(kind string) (Event, bool) {
 		return &CallEnded{}, true
 	case KindCallReoffer:
 		return &CallReoffer{}, true
+	case KindCallRefer:
+		return &CallRefer{}, true
+	case KindCallRequest:
+		return &CallRequest{}, true
 	case KindSIPRx:
 		return &SIPMessage{Direction: "rx"}, true
 	case KindSIPTx:

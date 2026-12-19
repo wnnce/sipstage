@@ -1,10 +1,13 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +24,9 @@ const (
 	byeTimeout = 5 * time.Second
 	// reofferTimeout bounds how long a re-INVITE waits for the call loop.
 	reofferTimeout = 2 * time.Second
+	// inboundRequestTimeout bounds how long an inbound in-dialog SIP request
+	// waits for Call.Respond before answering 501.
+	inboundRequestTimeout = 10 * time.Second
 )
 
 // Call is one SIP dialog, inbound (call_inbound.go) or outbound
@@ -77,8 +83,14 @@ type Call struct {
 	infoOnce sync.Once
 	infos    chan sipstage.DTMFRequest
 
+	// Pending inbound in-dialog requests awaiting Call.Respond.
+	reqMu       sync.Mutex
+	reqSeq      uint64
+	pendingReqs map[string]chan sipstage.SIPRespondRequest
+
 	// Owned by the loop goroutine.
-	acted bool // inbound: ring, answer or reject was requested
+	acted   bool // inbound: ring, answer, reject, ignore or challenge was requested
+	ignored bool // inbound: call.ignore requested; never send a final response
 	// established: the dialog is confirmed (2xx and ACK), so ending the call
 	// takes a BYE.
 	established bool
@@ -142,7 +154,12 @@ func (c *Call) start(first sipstage.Event) {
 	} else {
 		c.dialog.Trace(nil) // drop what the SIP layer buffered for us
 	}
-	c.dialog.Handle(port.DialogHandlers{Reoffer: c.reoffer, DTMF: c.onDTMF})
+	c.dialog.Handle(port.DialogHandlers{
+		Reoffer: c.reoffer,
+		DTMF:    c.onDTMF,
+		Refer:   c.onRefer,
+		Request: c.onRequest,
+	})
 	s.engine.wg.Go(c.loop)
 }
 
@@ -450,7 +467,7 @@ func (c *Call) finish() {
 		c.bye(ctx)
 	case state == stateAnswering:
 		// The answer goroutine sends the BYE once the ACK is in.
-	case c.in != nil && !answered && c.finalCode == 0 && !errors.Is(cause, errRemoteCancel):
+	case c.in != nil && !answered && c.finalCode == 0 && !c.ignored && !errors.Is(cause, errRemoteCancel):
 		c.respondFinal(480, "Temporarily Unavailable", nil)
 	case c.out != nil && !c.established:
 		c.dropLateAnswer(ctx)
@@ -533,6 +550,152 @@ func (c *Call) deliver(f sipstage.AudioFrame) {
 	}
 }
 
+// Hold implements sipstage.Call.
+func (c *Call) Hold(ctx context.Context) error { return c.setHold(ctx, true) }
+
+// Unhold implements sipstage.Call.
+func (c *Call) Unhold(ctx context.Context) error { return c.setHold(ctx, false) }
+
+func (c *Call) setHold(ctx context.Context, hold bool) error {
+	var offer []byte
+	if err := c.do(ctx, func() error {
+		if c.state.Load() != stateAnswered {
+			return c.stateError("hold")
+		}
+		var err error
+		offer, err = c.media.HoldOffer(hold)
+		return err
+	}); err != nil {
+		return err
+	}
+	if _, err := c.dialog.Reinvite(ctx, offer, nil); err != nil {
+		return fmt.Errorf("engine: hold reinvite: %w: %w", sipstage.ErrInternal, err)
+	}
+	return c.do(ctx, func() error {
+		if c.media != nil {
+			c.media.ApplyHold(hold, offer)
+		}
+		return nil
+	})
+}
+
+// Refer implements sipstage.Call.
+func (c *Call) Refer(ctx context.Context, req sipstage.ReferRequest) error {
+	target := strings.TrimSpace(req.ReferTo)
+	if target == "" {
+		return fmt.Errorf("engine: refer_to is required: %w", sipstage.ErrInvalidArgument)
+	}
+	if err := c.do(ctx, func() error {
+		if c.state.Load() != stateAnswered {
+			return c.stateError("refer")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := c.dialog.Refer(ctx, target, req.Headers); err != nil {
+		return fmt.Errorf("engine: refer: %w: %w", sipstage.ErrInternal, err)
+	}
+	return nil
+}
+
+// Request implements sipstage.Call.
+func (c *Call) Request(ctx context.Context, req sipstage.SIPRequest) (sipstage.SIPResponse, error) {
+	if strings.TrimSpace(req.Method) == "" {
+		return sipstage.SIPResponse{}, fmt.Errorf("engine: method is required: %w", sipstage.ErrInvalidArgument)
+	}
+	if err := c.do(ctx, func() error {
+		if c.state.Load() != stateAnswered {
+			return c.stateError("request")
+		}
+		return nil
+	}); err != nil {
+		return sipstage.SIPResponse{}, err
+	}
+	res, err := c.dialog.Request(ctx, req)
+	if err != nil {
+		return sipstage.SIPResponse{}, fmt.Errorf("engine: request: %w: %w", sipstage.ErrInternal, err)
+	}
+	return res, nil
+}
+
+// Respond implements sipstage.Call.
+func (c *Call) Respond(_ context.Context, req sipstage.SIPRespondRequest) error {
+	if req.RequestID == "" {
+		return fmt.Errorf("engine: request_id is required: %w", sipstage.ErrInvalidArgument)
+	}
+	if req.Code < 100 || req.Code > 699 {
+		return fmt.Errorf("engine: respond code %d: %w", req.Code, sipstage.ErrInvalidArgument)
+	}
+	c.reqMu.Lock()
+	ch, ok := c.pendingReqs[req.RequestID]
+	if ok {
+		delete(c.pendingReqs, req.RequestID)
+	}
+	c.reqMu.Unlock()
+	if !ok {
+		return fmt.Errorf("engine: request %s: %w", req.RequestID, sipstage.ErrNotFound)
+	}
+	ch <- req
+	return nil
+}
+
+func (c *Call) onRefer(referTo string, headers map[string][]string) {
+	_ = c.do(c.ctx, func() error {
+		c.session.emit(&sipstage.CallRefer{
+			EventHeader: sipstage.EventHeader{At: c.session.now(), CallID: c.id},
+			ReferTo:     referTo,
+			Headers:     headers,
+		})
+		return nil
+	})
+}
+
+func (c *Call) onRequest(ctx context.Context, req port.InboundRequest) sipstage.SIPRespondRequest {
+	c.reqMu.Lock()
+	if c.pendingReqs == nil {
+		c.pendingReqs = make(map[string]chan sipstage.SIPRespondRequest)
+	}
+	c.reqSeq++
+	id := "req_" + strconv.FormatUint(c.reqSeq, 10)
+	ch := make(chan sipstage.SIPRespondRequest, 1)
+	c.pendingReqs[id] = ch
+	c.reqMu.Unlock()
+
+	defer func() {
+		c.reqMu.Lock()
+		delete(c.pendingReqs, id)
+		c.reqMu.Unlock()
+	}()
+
+	if err := c.do(c.ctx, func() error {
+		c.session.emit(&sipstage.CallRequest{
+			EventHeader: sipstage.EventHeader{At: c.session.now(), CallID: c.id},
+			RequestID:   id,
+			Method:      req.Method,
+			Headers:     req.Headers,
+			ContentType: req.ContentType,
+			Body:        req.Body,
+		})
+		return nil
+	}); err != nil {
+		return sipstage.SIPRespondRequest{Code: 481, Reason: "Call/Transaction Does Not Exist"}
+	}
+
+	timer := time.NewTimer(inboundRequestTimeout)
+	defer timer.Stop()
+	select {
+	case resp := <-ch:
+		return resp
+	case <-c.ctx.Done():
+		return sipstage.SIPRespondRequest{Code: 481, Reason: "Call/Transaction Does Not Exist"}
+	case <-ctx.Done():
+		return sipstage.SIPRespondRequest{Code: 501, Reason: "Not Implemented"}
+	case <-timer.C:
+		return sipstage.SIPRespondRequest{Code: 501, Reason: "Not Implemented"}
+	}
+}
+
 // reoffer answers an SDP offer received inside the established dialog. It
 // runs on the SIP goroutine and does the work on the loop.
 func (c *Call) reoffer(method string, offer []byte) ([]byte, error) {
@@ -546,25 +709,39 @@ func (c *Call) reoffer(method string, offer []byte) ([]byte, error) {
 		} else {
 			answer, err = c.media.Reoffer(offer)
 		}
-		c.reportReoffer(method, err)
+		c.reportReoffer(method, offerDirection(offer), err)
 		return err
 	})
 	return answer, err
 }
 
+func offerDirection(offer []byte) string {
+	if len(offer) == 0 {
+		return ""
+	}
+	for line := range strings.Lines(string(offer)) {
+		switch strings.TrimSpace(line) {
+		case "a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive":
+			return strings.TrimPrefix(strings.TrimSpace(line), "a=")
+		}
+	}
+	return cmp.Or("", "sendrecv")
+}
+
 // reportReoffer emits call.reoffer. Loop goroutine only: events of a call
 // come from goroutines the engine waits for, never from the SIP stack's.
-func (c *Call) reportReoffer(method string, err error) {
+func (c *Call) reportReoffer(method, direction string, err error) {
 	ev := &sipstage.CallReoffer{
 		EventHeader: sipstage.EventHeader{At: c.session.now(), CallID: c.id},
 		Method:      method,
 		Accepted:    err == nil,
+		Direction:   direction,
 	}
 	if err != nil {
 		ev.Reason = err.Error()
 		c.log().WarnContext(c.ctx, "offer inside the dialog refused", "method", method, "err", err)
 	} else {
-		c.log().InfoContext(c.ctx, "offer inside the dialog accepted", "method", method)
+		c.log().InfoContext(c.ctx, "offer inside the dialog accepted", "method", method, "direction", direction)
 	}
 	c.session.emit(ev)
 }

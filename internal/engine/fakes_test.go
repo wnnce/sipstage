@@ -106,6 +106,13 @@ func (d *fakeDialog) Done() <-chan struct{} { return d.done }
 func (d *fakeDialog) SendDTMF(context.Context, rune, time.Duration) error {
 	return nil
 }
+func (d *fakeDialog) Reinvite(_ context.Context, sdp []byte, _ []sipstage.Header) ([]byte, error) {
+	return sdp, nil
+}
+func (d *fakeDialog) Refer(context.Context, string, []sipstage.Header) error { return nil }
+func (d *fakeDialog) Request(context.Context, sipstage.SIPRequest) (sipstage.SIPResponse, error) {
+	return sipstage.SIPResponse{Code: 200, Reason: "OK"}, nil
+}
 func (d *fakeDialog) Trace(func(sipstage.SIPMessage)) {}
 func (d *fakeDialog) end()                            { d.doneOnce.Do(func() { close(d.done) }) }
 
@@ -148,11 +155,13 @@ func (m *fakeMedia) Reoffer(offer []byte) ([]byte, error) {
 	}
 	return []byte("answer"), nil
 }
-func (m *fakeMedia) Start()             {}
-func (m *fakeMedia) Codec() string      { return "PCMA" }
-func (m *fakeMedia) SRTP() bool         { return m.opts.SRTP == sipstage.SRTPRequired }
-func (m *fakeMedia) LocalAddr() string  { return "192.0.2.1:20000" }
-func (m *fakeMedia) RemoteAddr() string { return "203.0.113.7:30000" }
+func (m *fakeMedia) HoldOffer(bool) ([]byte, error) { return []byte("offer"), nil }
+func (m *fakeMedia) ApplyHold(bool, []byte)         {}
+func (m *fakeMedia) Start()                         {}
+func (m *fakeMedia) Codec() string                  { return "PCMA" }
+func (m *fakeMedia) SRTP() bool                     { return m.opts.SRTP == sipstage.SRTPRequired }
+func (m *fakeMedia) LocalAddr() string              { return "192.0.2.1:20000" }
+func (m *fakeMedia) RemoteAddr() string             { return "203.0.113.7:30000" }
 func (m *fakeMedia) Mark(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -212,6 +221,13 @@ func (d *fakeOutDialog) Trace(func(sipstage.SIPMessage)) {}
 func (d *fakeOutDialog) Handle(port.DialogHandlers)      {}
 func (d *fakeOutDialog) SendDTMF(context.Context, rune, time.Duration) error {
 	return nil
+}
+func (d *fakeOutDialog) Reinvite(_ context.Context, sdp []byte, _ []sipstage.Header) ([]byte, error) {
+	return sdp, nil
+}
+func (d *fakeOutDialog) Refer(context.Context, string, []sipstage.Header) error { return nil }
+func (d *fakeOutDialog) Request(context.Context, sipstage.SIPRequest) (sipstage.SIPResponse, error) {
+	return sipstage.SIPResponse{Code: 200, Reason: "OK"}, nil
 }
 func (d *fakeOutDialog) end() { d.doneOnce.Do(func() { close(d.done) }) }
 

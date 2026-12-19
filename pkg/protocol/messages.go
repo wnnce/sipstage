@@ -34,6 +34,13 @@ const (
 	CmdCallEarly     = "call.early_media"
 	CmdCallAnswer    = "call.answer"
 	CmdCallReject    = "call.reject"
+	CmdCallIgnore    = "call.ignore"
+	CmdCallChallenge = "call.challenge"
+	CmdCallHold      = "call.hold"
+	CmdCallUnhold    = "call.unhold"
+	CmdCallRefer     = "call.refer"
+	CmdCallRequest   = "call.request"
+	CmdCallRespond   = "call.respond"
 	CmdCallHangup    = "call.hangup"
 	CmdMediaMark     = "media.mark"
 	CmdMediaClear    = "media.clear"
@@ -185,6 +192,38 @@ type (
 		Reason  string
 		Headers []sipstage.Header
 	}
+	// IgnoreCallCmd keeps an inbound call open after 100 Trying without a final response.
+	IgnoreCallCmd struct {
+		CommandHeader
+	}
+	// ChallengeCallCmd sends a 401 or 407 Digest challenge on an inbound call.
+	ChallengeCallCmd struct {
+		CommandHeader
+		Request sipstage.ChallengeRequest
+	}
+	// HoldCallCmd puts an established call on hold via re-INVITE.
+	HoldCallCmd struct {
+		CommandHeader
+	}
+	// UnholdCallCmd resumes an established call from hold via re-INVITE.
+	UnholdCallCmd struct {
+		CommandHeader
+	}
+	// ReferCallCmd sends an in-dialog REFER request.
+	ReferCallCmd struct {
+		CommandHeader
+		Request sipstage.ReferRequest
+	}
+	// RequestCallCmd sends an arbitrary in-dialog SIP request.
+	RequestCallCmd struct {
+		CommandHeader
+		Request sipstage.SIPRequest
+	}
+	// RespondCallCmd answers an inbound in-dialog SIP request reported by call.request.
+	RespondCallCmd struct {
+		CommandHeader
+		Request sipstage.SIPRespondRequest
+	}
 	// HangupCallCmd terminates a call with BYE or CANCEL.
 	HangupCallCmd struct {
 		CommandHeader
@@ -254,6 +293,27 @@ func (*AnswerCallCmd) CommandName() string { return CmdCallAnswer }
 
 // CommandName implements Command.
 func (*RejectCallCmd) CommandName() string { return CmdCallReject }
+
+// CommandName implements Command.
+func (*IgnoreCallCmd) CommandName() string { return CmdCallIgnore }
+
+// CommandName implements Command.
+func (*ChallengeCallCmd) CommandName() string { return CmdCallChallenge }
+
+// CommandName implements Command.
+func (*HoldCallCmd) CommandName() string { return CmdCallHold }
+
+// CommandName implements Command.
+func (*UnholdCallCmd) CommandName() string { return CmdCallUnhold }
+
+// CommandName implements Command.
+func (*ReferCallCmd) CommandName() string { return CmdCallRefer }
+
+// CommandName implements Command.
+func (*RequestCallCmd) CommandName() string { return CmdCallRequest }
+
+// CommandName implements Command.
+func (*RespondCallCmd) CommandName() string { return CmdCallRespond }
 
 // CommandName implements Command.
 func (*HangupCallCmd) CommandName() string { return CmdCallHangup }
@@ -358,7 +418,7 @@ func marshalCommandJSON(cmd Command) ([]byte, error) {
 		params = c.Options
 	case *ResumeSessionCmd:
 		params = wireSessionResume{SessionID: c.SessionID, AfterSeq: c.AfterSeq}
-	case *CloseSessionCmd, *ClearMediaCmd, *StopRecordingCmd:
+	case *CloseSessionCmd, *ClearMediaCmd, *StopRecordingCmd, *IgnoreCallCmd, *HoldCallCmd, *UnholdCallCmd:
 	case *ReserveNumberCmd:
 		params = c.Request
 	case *ReleaseNumberCmd:
@@ -373,6 +433,14 @@ func marshalCommandJSON(cmd Command) ([]byte, error) {
 		params = wireCallResponse{Headers: c.Headers}
 	case *RejectCallCmd:
 		params = wireCallReject{Code: c.Code, Reason: c.Reason, Headers: c.Headers}
+	case *ChallengeCallCmd:
+		params = c.Request
+	case *ReferCallCmd:
+		params = c.Request
+	case *RequestCallCmd:
+		params = c.Request
+	case *RespondCallCmd:
+		params = c.Request
 	case *HangupCallCmd:
 		params = wireCallResponse{Headers: c.Headers}
 	case *MarkMediaCmd:
@@ -460,6 +528,24 @@ func decodeWireCommand(wc wireCommand) (Command, error) {
 			return nil, err
 		}
 		return &RejectCallCmd{CommandHeader: hdr, Code: p.Code, Reason: p.Reason, Headers: p.Headers}, nil
+	case CmdCallIgnore:
+		return &IgnoreCallCmd{CommandHeader: hdr}, nil
+	case CmdCallChallenge:
+		cmd := &ChallengeCallCmd{CommandHeader: hdr}
+		return cmd, decodeJSONParams(wc.Type, wc.Params, &cmd.Request)
+	case CmdCallHold:
+		return &HoldCallCmd{CommandHeader: hdr}, nil
+	case CmdCallUnhold:
+		return &UnholdCallCmd{CommandHeader: hdr}, nil
+	case CmdCallRefer:
+		cmd := &ReferCallCmd{CommandHeader: hdr}
+		return cmd, decodeJSONParams(wc.Type, wc.Params, &cmd.Request)
+	case CmdCallRequest:
+		cmd := &RequestCallCmd{CommandHeader: hdr}
+		return cmd, decodeJSONParams(wc.Type, wc.Params, &cmd.Request)
+	case CmdCallRespond:
+		cmd := &RespondCallCmd{CommandHeader: hdr}
+		return cmd, decodeJSONParams(wc.Type, wc.Params, &cmd.Request)
 	case CmdCallHangup:
 		var p wireCallResponse
 		if err := decodeJSONParams(wc.Type, wc.Params, &p); err != nil {

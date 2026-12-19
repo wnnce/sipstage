@@ -81,6 +81,45 @@ func (c *call) Reject(ctx context.Context, code int, reason string, headers ...s
 	return c.command(ctx, &protocol.RejectCallCmd{CommandHeader: c.hdr(), Code: code, Reason: reason, Headers: headers})
 }
 
+func (c *call) Ignore(ctx context.Context) error {
+	return c.command(ctx, &protocol.IgnoreCallCmd{CommandHeader: c.hdr()})
+}
+
+func (c *call) Challenge(ctx context.Context, req sipstage.ChallengeRequest) error {
+	return c.command(ctx, &protocol.ChallengeCallCmd{CommandHeader: c.hdr(), Request: req})
+}
+
+func (c *call) Hold(ctx context.Context) error {
+	return c.command(ctx, &protocol.HoldCallCmd{CommandHeader: c.hdr()})
+}
+
+func (c *call) Unhold(ctx context.Context) error {
+	return c.command(ctx, &protocol.UnholdCallCmd{CommandHeader: c.hdr()})
+}
+
+func (c *call) Refer(ctx context.Context, req sipstage.ReferRequest) error {
+	return c.command(ctx, &protocol.ReferCallCmd{CommandHeader: c.hdr(), Request: req})
+}
+
+func (c *call) Request(ctx context.Context, req sipstage.SIPRequest) (sipstage.SIPResponse, error) {
+	if c.state.Load() == stateEnded {
+		return sipstage.SIPResponse{}, sipstage.ErrCallEnded
+	}
+	ack, err := c.s.do(ctx, &protocol.RequestCallCmd{CommandHeader: c.hdr(), Request: req})
+	if err != nil {
+		return sipstage.SIPResponse{}, err
+	}
+	var resp sipstage.SIPResponse
+	if err := ack.DecodeResult(&resp); err != nil {
+		return sipstage.SIPResponse{}, fmt.Errorf("client: decode sip response: %w", err)
+	}
+	return resp, nil
+}
+
+func (c *call) Respond(ctx context.Context, req sipstage.SIPRespondRequest) error {
+	return c.command(ctx, &protocol.RespondCallCmd{CommandHeader: c.hdr(), Request: req})
+}
+
 func (c *call) Hangup(ctx context.Context, headers ...sipstage.Header) error {
 	return c.command(ctx, &protocol.HangupCallCmd{CommandHeader: c.hdr(), Headers: headers})
 }

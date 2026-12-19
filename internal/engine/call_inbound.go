@@ -1,8 +1,11 @@
 package engine
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
 	"fmt"
+	"strings"
 
 	"github.com/wnnce/sipstage/internal/engine/port"
 
@@ -71,6 +74,47 @@ func (c *Call) Reject(ctx context.Context, code int, reason string, headers ...s
 	return c.do(ctx, func() error {
 		if !c.awaitingAnswer() {
 			return c.stateError("reject")
+		}
+		c.acted = true
+		c.reject(code, reason, headers, errRejected)
+		return nil
+	})
+}
+
+// Ignore implements sipstage.Call.
+func (c *Call) Ignore(ctx context.Context) error {
+	return c.do(ctx, func() error {
+		if !c.awaitingAnswer() {
+			return c.stateError("ignore")
+		}
+		c.acted = true
+		c.ignored = true
+		c.log().InfoContext(c.ctx, "call ignored")
+		return nil
+	})
+}
+
+// Challenge implements sipstage.Call.
+func (c *Call) Challenge(ctx context.Context, req sipstage.ChallengeRequest) error {
+	code := cmp.Or(req.Code, 401)
+	if code != 401 && code != 407 {
+		return fmt.Errorf("engine: challenge code %d (must be 401 or 407): %w", code, sipstage.ErrInvalidArgument)
+	}
+	realm := cmp.Or(req.Realm, "sipstage")
+	nonce := cmp.Or(req.Nonce, rand.Text())
+	alg := strings.ToUpper(cmp.Or(req.Algorithm, "MD5"))
+	if alg != "MD5" && alg != "SHA-256" {
+		return fmt.Errorf("engine: challenge algorithm %q (MD5 or SHA-256): %w", alg, sipstage.ErrInvalidArgument)
+	}
+	headerName, reason := "WWW-Authenticate", "Unauthorized"
+	if code == 407 {
+		headerName, reason = "Proxy-Authenticate", "Proxy Authentication Required"
+	}
+	authVal := fmt.Sprintf(`Digest realm=%q, nonce=%q, algorithm=%s, qop="auth"`, realm, nonce, alg)
+	headers := append([]sipstage.Header{{Name: headerName, Value: authVal}}, req.Headers...)
+	return c.do(ctx, func() error {
+		if !c.awaitingAnswer() {
+			return c.stateError("challenge")
 		}
 		c.acted = true
 		c.reject(code, reason, headers, errRejected)

@@ -33,6 +33,17 @@ func TestSameMedia(t *testing.T) {
 	assert.Contains(t, sameMedia(current, change("30000", "30002"), "8"), "address changed")
 	assert.Contains(t, sameMedia(current, change("RTP/AVP", "RTP/SAVP"), "8"), "profile changed")
 	assert.Contains(t, sameMedia(current, change("8 0 101", "0 101"), "8"), "no longer offered")
-	assert.Contains(t, sameMedia(current, change("a=sendrecv", "a=sendonly"), "8"), "hold")
+	assert.Empty(t, sameMedia(current, change("a=sendrecv", "a=sendonly"), "8"), "hold is accepted")
+	assert.Empty(t, sameMedia(current, change("a=sendrecv", "a=inactive"), "8"), "inactive hold is accepted")
 	assert.Contains(t, sameMedia(current, change("a=sendrecv", "a=crypto:1 X inline:NEW\r\na=sendrecv"), "8"), "srtp key")
+}
+
+func TestSDPWithDirection(t *testing.T) {
+	held := sdpWithDirection([]byte(baseOffer), "sendonly")
+	assert.Contains(t, string(held), "o=- 1 2 IN IP4 10.0.0.1", "origin version incremented")
+	assert.Equal(t, "sendonly", parseAudio(held).direction)
+
+	resumed := sdpWithDirection(held, "sendrecv")
+	assert.Contains(t, string(resumed), "o=- 1 3 IN IP4 10.0.0.1")
+	assert.Equal(t, "sendrecv", parseAudio(resumed).direction)
 }

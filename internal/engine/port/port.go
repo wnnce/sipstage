@@ -30,6 +30,21 @@ type Dialog interface {
 	// SendDTMF sends one digit in a SIP INFO (application/dtmf-relay) and
 	// waits for the response; a non-2xx response is an error.
 	SendDTMF(ctx context.Context, digit rune, duration time.Duration) error
+	// Reinvite sends an in-dialog INVITE with sdp, acknowledges a 2xx with
+	// ACK, and returns the remote SDP answer.
+	Reinvite(ctx context.Context, sdp []byte, headers []sipstage.Header) ([]byte, error)
+	// Refer sends an in-dialog REFER with Refer-To.
+	Refer(ctx context.Context, referTo string, headers []sipstage.Header) error
+	// Request sends an arbitrary in-dialog SIP request and returns the response.
+	Request(ctx context.Context, req sipstage.SIPRequest) (sipstage.SIPResponse, error)
+}
+
+// InboundRequest is an arbitrary in-dialog SIP request handed to DialogHandlers.Request.
+type InboundRequest struct {
+	Method      string
+	Headers     map[string][]string
+	ContentType string
+	Body        string
 }
 
 // DialogHandlers receive requests inside an established dialog. They run
@@ -40,6 +55,10 @@ type DialogHandlers struct {
 	Reoffer func(method string, offer []byte) ([]byte, error)
 	// DTMF receives a digit from a SIP INFO.
 	DTMF func(digit rune, duration time.Duration)
+	// Refer receives an in-dialog REFER (replied 202 Accepted).
+	Refer func(referTo string, headers map[string][]string)
+	// Request handles any other in-dialog SIP request and returns the response to send.
+	Request func(ctx context.Context, req InboundRequest) sipstage.SIPRespondRequest
 }
 
 // InboundDialog is the SIP side of an inbound call.
@@ -138,6 +157,11 @@ type Media interface {
 	// Reoffer answers an offer received after the call was established. An
 	// empty offer asks for the current local SDP.
 	Reoffer(offer []byte) ([]byte, error)
+	// HoldOffer builds a local SDP offer for hold (a=sendonly) or unhold
+	// (a=sendrecv) with an incremented origin version.
+	HoldOffer(hold bool) ([]byte, error)
+	// ApplyHold updates local hold state after a hold/unhold re-INVITE succeeds.
+	ApplyHold(hold bool, localOffer []byte)
 	// Start begins sending and receiving RTP.
 	Start()
 	Codec() string

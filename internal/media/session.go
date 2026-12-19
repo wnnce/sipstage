@@ -58,6 +58,7 @@ type Session struct {
 	remoteSDP []byte
 
 	started    atomic.Bool
+	txPaused   atomic.Bool
 	queue      txQueue
 	txResample txResampler
 	speechCfg  atomic.Pointer[audio.SpeechConfig]
@@ -162,9 +163,9 @@ func (s *Session) Accept(answer []byte) error {
 // the media: the RTP loops keep running with what was negotiated.
 var ErrReofferUnsupported = errors.New("media: offer changes the media")
 
-// Reoffer implements port.Media. Only an offer that keeps the media as
-// negotiated is accepted (a session refresh), and the answer is the SDP we
-// sent before. An empty offer gets that SDP as our offer.
+// Reoffer implements port.Media. Offers that keep the negotiated codec,
+// address, profile and SRTP key are accepted (session refreshes and RFC 3264
+// hold/unhold); others are refused. An empty offer returns our current SDP.
 func (s *Session) Reoffer(offer []byte) ([]byte, error) {
 	if !s.negotiated() {
 		return nil, fmt.Errorf("media: no negotiated media: %w", ErrReofferUnsupported)
@@ -172,10 +173,32 @@ func (s *Session) Reoffer(offer []byte) ([]byte, error) {
 	if len(offer) == 0 {
 		return s.localSDP, nil
 	}
-	if reason := sameMedia(parseAudio(s.remoteSDP), parseAudio(offer), s.remotePT()); reason != "" {
+	offered := parseAudio(offer)
+	if reason := sameMedia(parseAudio(s.remoteSDP), offered, s.remotePT()); reason != "" {
 		return nil, fmt.Errorf("media: %s: %w", reason, ErrReofferUnsupported)
 	}
+	ansDir := answerDirection(offered.direction)
+	s.txPaused.Store(ansDir == "recvonly" || ansDir == "inactive")
+	s.localSDP = sdpWithDirection(s.localSDP, ansDir)
 	return s.localSDP, nil
+}
+
+// HoldOffer implements port.Media.
+func (s *Session) HoldOffer(hold bool) ([]byte, error) {
+	if !s.negotiated() {
+		return nil, fmt.Errorf("media: hold before negotiation: %w", sipstage.ErrInvalidState)
+	}
+	dir := "sendrecv"
+	if hold {
+		dir = "sendonly"
+	}
+	return sdpWithDirection(s.localSDP, dir), nil
+}
+
+// ApplyHold implements port.Media.
+func (s *Session) ApplyHold(_ bool, localOffer []byte) {
+	s.localSDP = localOffer
+	s.txPaused.Store(false)
 }
 
 // useNegotiatedCodec sets up the codec agreed in SDP.
@@ -613,6 +636,10 @@ func (s *Session) sendLoop() {
 }
 
 func (s *Session) sendSlot(out *rtp.Packet, slot, silence []int16, silencePayload, payloadBuf []byte) []byte {
+	if s.txPaused.Load() {
+		out.Timestamp += s.clock / 50
+		return payloadBuf
+	}
 	t := s.queue.pop(slot)
 	samples := t.samples
 	switch {

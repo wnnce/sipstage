@@ -192,11 +192,12 @@ Reservations:
 | `call.answer` | `{"headers"?}` | 200 with SDP (the same SDP as early media, if any). Acked once the ACK arrives. |
 | `call.reject` | `{"code", "reason"?, "headers"?}` | 3xx–6xx final response |
 | `call.hangup` | `{"headers"?}` | BYE once answered; before that, 480 for inbound and CANCEL for outbound |
-| `call.challenge` | | *planned:* 401/407 digest challenge |
-| `call.ignore` | | *planned:* send 100 and never a final response |
-| `call.hold`, `call.unhold` | | *planned:* re-INVITE |
-| `call.refer` | | *planned:* transfer |
-| `call.request`, `call.respond` | | *planned:* arbitrary in-dialog requests and responses |
+| `call.challenge` | `{"code"?, "realm"?, "nonce"?, "algorithm"?, "headers"?}` | 401 (default) or 407 Digest challenge (`WWW-Authenticate` / `Proxy-Authenticate`) |
+| `call.ignore` | none | Keep an inbound call open after 100 Trying with no final response (cancels unattended timeout and suppresses auto-480) |
+| `call.hold`, `call.unhold` | none | In-dialog re-INVITE switching media direction (`a=sendonly` / `a=sendrecv`) |
+| `call.refer` | `{"refer_to", "headers"?}` | In-dialog RFC 3515 `REFER` with `Refer-To` |
+| `call.request` | `{"method", "headers"?, "content_type"?, "body"?}` | Send an arbitrary in-dialog SIP request; ack result is `{"code", "reason", "headers"?, "body"?}` |
+| `call.respond` | `{"request_id", "code", "reason"?, "headers"?, "content_type"?, "body"?}` | Answer an inbound in-dialog request reported by `call.request` |
 
 `headers` is a list: `[{"name": "X-Test", "value": "1"}]`.
 
@@ -237,7 +238,7 @@ DTMF:
   INFO, `media.dtmf_tx` carries `error`.
 - Received telephone-events and INFOs (`application/dtmf-relay` or
   `application/dtmf`) produce `media.dtmf_rx`. INFOs with other content types
-  get 415.
+  are delivered as `call.request` events awaiting `call.respond`.
 
 Recordings and downlink audio use the call's sample rate: 8 kHz for G.711,
 16 kHz for G.722. Assets keep the rate they were uploaded with and are
@@ -261,6 +262,9 @@ Every event is a JSON object with these common fields:
 | `call.progress` | `code`, `reason`: a 1xx received on an outbound call |
 | `call.early_media` | the same as `call.answered`; media started before the answer |
 | `call.answered` | `codec` (`PCMA`, `PCMU` or `G722`), `local_media`, `remote_media`, `srtp` (whether media is encrypted) |
+| `call.reoffer` | `method` (`INVITE` or `UPDATE`), `accepted`, `direction` (`sendrecv`, `sendonly`, `recvonly`, `inactive`), `reason` (when refused) |
+| `call.refer` | `refer_to`, `headers`: inbound in-dialog `REFER` (replied 202 Accepted) |
+| `call.request` | `request_id`, `method`, `headers`, `content_type`, `body`: inbound in-dialog SIP request awaiting `call.respond` |
 | `call.ended` | `cause`; `code` and `reason` (the final response status and reason phrase of an unanswered call: sent by the platform for inbound calls, received for outbound); `duration_ns`; `stats` |
 | `sip.rx`, `sip.tx` | `transport`, `remote`, `message` (the raw message) |
 | `media.first_rx`, `media.first_tx` | `remote`: time and source of the first RTP packet |

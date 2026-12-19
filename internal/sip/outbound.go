@@ -194,6 +194,33 @@ func (d *OutDialog) SendDTMF(ctx context.Context, digit rune, duration time.Dura
 	return sendDTMF(ctx, d.dlg, target, digit, duration)
 }
 
+// Reinvite implements port.OutboundDialog.
+func (d *OutDialog) Reinvite(ctx context.Context, sdp []byte, headers []sipstage.Header) ([]byte, error) {
+	target, err := d.remoteTarget()
+	if err != nil {
+		return nil, err
+	}
+	return sendReinvite(ctx, d.dlg, target, sdp, headers)
+}
+
+// Refer implements port.OutboundDialog.
+func (d *OutDialog) Refer(ctx context.Context, referTo string, headers []sipstage.Header) error {
+	target, err := d.remoteTarget()
+	if err != nil {
+		return err
+	}
+	return sendRefer(ctx, d.dlg, target, referTo, headers)
+}
+
+// Request implements port.OutboundDialog.
+func (d *OutDialog) Request(ctx context.Context, req sipstage.SIPRequest) (sipstage.SIPResponse, error) {
+	target, err := d.remoteTarget()
+	if err != nil {
+		return sipstage.SIPResponse{}, err
+	}
+	return sendRequest(ctx, d.dlg, target, req)
+}
+
 // Bye implements port.OutboundDialog.
 func (d *OutDialog) Bye(ctx context.Context, headers []sipstage.Header) error {
 	target, err := d.remoteTarget()

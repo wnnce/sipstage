@@ -83,6 +83,21 @@ func (d *Dialog) SendDTMF(ctx context.Context, digit rune, duration time.Duratio
 	return sendDTMF(ctx, d.dlg, d.req.Contact().Address, digit, duration)
 }
 
+// Reinvite implements port.InboundDialog.
+func (d *Dialog) Reinvite(ctx context.Context, sdp []byte, headers []sipstage.Header) ([]byte, error) {
+	return sendReinvite(ctx, d.dlg, d.req.Contact().Address, sdp, headers)
+}
+
+// Refer implements port.InboundDialog.
+func (d *Dialog) Refer(ctx context.Context, referTo string, headers []sipstage.Header) error {
+	return sendRefer(ctx, d.dlg, d.req.Contact().Address, referTo, headers)
+}
+
+// Request implements port.InboundDialog.
+func (d *Dialog) Request(ctx context.Context, req sipstage.SIPRequest) (sipstage.SIPResponse, error) {
+	return sendRequest(ctx, d.dlg, d.req.Contact().Address, req)
+}
+
 // Done implements port.InboundDialog.
 func (d *Dialog) Done() <-chan struct{} { return d.dlg.Context().Done() }
 

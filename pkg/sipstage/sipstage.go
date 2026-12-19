@@ -245,6 +245,21 @@ type Call interface {
 	Answer(ctx context.Context, headers ...Header) error
 	// Reject sends a final 3xx-6xx response.
 	Reject(ctx context.Context, code int, reason string, headers ...Header) error
+	// Ignore keeps an inbound call open after 100 Trying without sending a
+	// final response (cancels unattended timeout and suppresses auto-480).
+	Ignore(ctx context.Context) error
+	// Challenge sends a 401 or 407 Digest challenge on an inbound call.
+	Challenge(ctx context.Context, req ChallengeRequest) error
+	// Hold places an established call on hold via re-INVITE (a=sendonly).
+	Hold(ctx context.Context) error
+	// Unhold resumes an established call from hold via re-INVITE (a=sendrecv).
+	Unhold(ctx context.Context) error
+	// Refer sends an in-dialog RFC 3515 REFER request.
+	Refer(ctx context.Context, req ReferRequest) error
+	// Request sends an arbitrary in-dialog SIP request and returns the response.
+	Request(ctx context.Context, req SIPRequest) (SIPResponse, error)
+	// Respond answers an inbound in-dialog SIP request reported by call.request.
+	Respond(ctx context.Context, req SIPRespondRequest) error
 	// Hangup sends BYE when answered. Before the answer it rejects an
 	// inbound call with 480 and cancels an outbound one.
 	Hangup(ctx context.Context, headers ...Header) error
@@ -333,4 +348,52 @@ func (r DTMFRequest) Normalize() (DTMFRequest, error) {
 type RecordRequest struct {
 	// Retention keeps the file this long; zero uses the platform default.
 	Retention time.Duration `json:"retention,omitempty"`
+}
+
+// ChallengeRequest sends a 401 or 407 Digest challenge on an inbound call.
+type ChallengeRequest struct {
+	// Code is 401 (default) or 407.
+	Code int `json:"code,omitempty"`
+	// Realm is the Digest realm (defaults to "sipstage").
+	Realm string `json:"realm,omitempty"`
+	// Nonce is the Digest nonce; a random one is generated when empty.
+	Nonce string `json:"nonce,omitempty"`
+	// Algorithm is MD5 (default) or SHA-256.
+	Algorithm string `json:"algorithm,omitempty"`
+	// Headers are extra SIP headers added to the challenge response.
+	Headers []Header `json:"headers,omitempty"`
+}
+
+// ReferRequest sends an in-dialog RFC 3515 REFER.
+type ReferRequest struct {
+	// ReferTo is the Refer-To target URI.
+	ReferTo string `json:"refer_to"`
+	// Headers are extra SIP headers added to the REFER.
+	Headers []Header `json:"headers,omitempty"`
+}
+
+// SIPRequest sends an arbitrary in-dialog SIP request.
+type SIPRequest struct {
+	Method      string   `json:"method"`
+	Headers     []Header `json:"headers,omitempty"`
+	ContentType string   `json:"content_type,omitempty"`
+	Body        string   `json:"body,omitempty"`
+}
+
+// SIPResponse is the remote peer's response to Call.Request.
+type SIPResponse struct {
+	Code    int                 `json:"code"`
+	Reason  string              `json:"reason"`
+	Headers map[string][]string `json:"headers,omitempty"`
+	Body    string              `json:"body,omitempty"`
+}
+
+// SIPRespondRequest answers an inbound in-dialog request reported by call.request.
+type SIPRespondRequest struct {
+	RequestID   string   `json:"request_id"`
+	Code        int      `json:"code"`
+	Reason      string   `json:"reason,omitempty"`
+	Headers     []Header `json:"headers,omitempty"`
+	ContentType string   `json:"content_type,omitempty"`
+	Body        string   `json:"body,omitempty"`
 }

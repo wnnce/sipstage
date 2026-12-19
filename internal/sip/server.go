@@ -328,7 +328,19 @@ func (s *Server) onOptions(req *sip.Request, tx sip.ServerTransaction) {
 }
 
 func (s *Server) onNoRoute(req *sip.Request, tx sip.ServerTransaction) {
-	ctx := logging.With(context.Background(), "sip_call_id", callID(req))
+	ctx := requestContext(req)
+	if isInDialog(req) {
+		h, ok := s.inDialog(ctx, req, tx)
+		if !ok {
+			return
+		}
+		if req.Method == sip.REFER {
+			s.onRefer(ctx, req, tx, h)
+			return
+		}
+		s.handleInDialogRequest(ctx, req, tx, h)
+		return
+	}
 	s.log.InfoContext(ctx, "unsupported SIP method", "method", req.Method.String())
 	s.reply(ctx, req, tx, 405, "Method Not Allowed")
 }

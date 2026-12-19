@@ -12,9 +12,9 @@ import (
 	"github.com/wnnce/sipstage/pkg/sipstage"
 )
 
-// A session refresh (re-INVITE with the same SDP, or UPDATE) keeps the call;
-// a hold is refused with 488 and the call keeps going too. Before the fix a
-// re-INVITE was taken for a new call.
+// A session refresh or RFC 3264 hold/unhold keeps the call; an unsupported
+// media change (such as switching profile) is refused with 488 and the call
+// keeps going too. Before the fix a re-INVITE was taken for a new call.
 func TestReofferInsideACall(t *testing.T) {
 	p := startPlatform(t)
 	s, events, number := openSession(t, p, sipstage.SessionOptions{Audio: sipstage.AudioPCM8k, SIPTrace: true})
@@ -31,7 +31,18 @@ func TestReofferInsideACall(t *testing.T) {
 	assert.Contains(t, string(body), "m=audio ", "the answer is our SDP")
 
 	hold := strings.Replace(string(res.call.Offer()), "a=sendrecv", "a=sendonly", 1)
-	code, _, err = res.call.Reinvite(t.Context(), []byte(hold))
+	code, body, err = res.call.Reinvite(t.Context(), []byte(hold))
+	require.NoError(t, err)
+	assert.Equal(t, 200, code)
+	assert.Contains(t, string(body), "a=recvonly", "hold is answered with recvonly")
+
+	code, body, err = res.call.Reinvite(t.Context(), res.call.Offer())
+	require.NoError(t, err)
+	assert.Equal(t, 200, code)
+	assert.Contains(t, string(body), "a=sendrecv", "unhold restores sendrecv")
+
+	badProfile := strings.Replace(string(res.call.Offer()), "RTP/AVP", "RTP/SAVP", 1)
+	code, _, err = res.call.Reinvite(t.Context(), []byte(badProfile))
 	require.NoError(t, err)
 	assert.Equal(t, 488, code)
 
@@ -64,10 +75,14 @@ func TestReofferInsideACall(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, incomings, "a re-INVITE is not a new call")
-	require.Len(t, reoffers, 2, "UPDATE without SDP is a plain refresh")
+	require.Len(t, reoffers, 4, "UPDATE without SDP is a plain refresh")
 	assert.True(t, reoffers[0].Accepted)
-	assert.False(t, reoffers[1].Accepted)
-	assert.Contains(t, reoffers[1].Reason, "hold")
+	assert.True(t, reoffers[1].Accepted)
+	assert.Equal(t, "sendonly", reoffers[1].Direction)
+	assert.True(t, reoffers[2].Accepted)
+	assert.Equal(t, "sendrecv", reoffers[2].Direction)
+	assert.False(t, reoffers[3].Accepted)
+	assert.Contains(t, reoffers[3].Reason, "profile")
 	bye := traced(events, "tx", "BYE ")
 	require.NotNil(t, bye)
 	assert.Contains(t, bye.Message, "Reason: Q.850;cause=16", "hangup headers go on the BYE")

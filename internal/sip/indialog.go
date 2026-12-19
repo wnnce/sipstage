@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -148,6 +149,10 @@ func (s *Server) onInfo(req *sip.Request, tx sip.ServerTransaction) {
 	digit, duration, err := parseDTMF(contentType, req.Body())
 	switch {
 	case errors.Is(err, errNotDTMF):
+		if h.Request != nil {
+			s.handleInDialogRequest(ctx, req, tx, h)
+			return
+		}
 		s.log.InfoContext(ctx, "INFO without DTMF refused", "content_type", contentType)
 		s.reply(ctx, req, tx, 415, "Unsupported Media Type")
 		return
@@ -160,6 +165,69 @@ func (s *Server) onInfo(req *sip.Request, tx sip.ServerTransaction) {
 	if h.DTMF != nil {
 		h.DTMF(digit, duration)
 	}
+}
+
+func (s *Server) onRefer(ctx context.Context, req *sip.Request, tx sip.ServerTransaction, h port.DialogHandlers) {
+	ref := req.GetHeader("Refer-To")
+	if ref == nil || strings.TrimSpace(ref.Value()) == "" {
+		s.reply(ctx, req, tx, 400, "Bad Request")
+		return
+	}
+	target := strings.TrimSpace(ref.Value())
+	if r, ok := ref.(*sip.ReferToHeader); ok {
+		target = r.Address.String()
+	} else if s, ok := strings.CutPrefix(target, "<"); ok {
+		if u, _, ok := strings.Cut(s, ">"); ok {
+			target = u
+		}
+	}
+	s.reply(ctx, req, tx, 202, "Accepted")
+	if h.Refer != nil {
+		h.Refer(target, headerMap(req))
+	}
+}
+
+func (s *Server) handleInDialogRequest(ctx context.Context, req *sip.Request, tx sip.ServerTransaction, h port.DialogHandlers) {
+	if h.Request == nil {
+		s.reply(ctx, req, tx, 405, "Method Not Allowed")
+		return
+	}
+	ct := ""
+	if hdr := req.ContentType(); hdr != nil {
+		ct = hdr.Value()
+	}
+	resp := h.Request(ctx, port.InboundRequest{
+		Method:      req.Method.String(),
+		Headers:     headerMap(req),
+		ContentType: ct,
+		Body:        string(req.Body()),
+	})
+	code := resp.Code
+	if code < 100 || code > 699 {
+		code = 501
+	}
+	reason := resp.Reason
+	if reason == "" {
+		reason = http.StatusText(code)
+	}
+	res := sip.NewResponseFromRequest(req, code, reason, []byte(resp.Body))
+	if resp.ContentType != "" {
+		res.AppendHeader(sip.NewHeader("Content-Type", resp.ContentType))
+	}
+	for _, hdr := range toHeaders(resp.Headers) {
+		res.AppendHeader(hdr)
+	}
+	if err := tx.Respond(res); err != nil {
+		s.log.WarnContext(ctx, "send response failed", "code", code, "err", err)
+	}
+}
+
+func headerMap(msg interface{ Headers() []sip.Header }) map[string][]string {
+	out := make(map[string][]string)
+	for _, h := range msg.Headers() {
+		out[h.Name()] = append(out[h.Name()], h.Value())
+	}
+	return out
 }
 
 var errNotDTMF = errors.New("sip: not a DTMF content type")
@@ -215,10 +283,15 @@ func dtmfDigit(signal string) (rune, bool) {
 	return 0, false
 }
 
-// sendDTMF sends a digit in an INFO inside dlg, to target.
-func sendDTMF(ctx context.Context, dlg interface {
+// dialogSender is the subset of sipgo dialog sessions used to send in-dialog
+// requests and re-INVITE ACKs.
+type dialogSender interface {
 	Do(context.Context, *sip.Request) (*sip.Response, error)
-}, target sip.Uri, digit rune, duration time.Duration) error {
+	WriteRequest(*sip.Request) error
+}
+
+// sendDTMF sends a digit in an INFO inside dlg, to target.
+func sendDTMF(ctx context.Context, dlg dialogSender, target sip.Uri, digit rune, duration time.Duration) error {
 	req := sip.NewRequest(sip.INFO, *target.Clone())
 	req.AppendHeader(sip.NewHeader("Content-Type", contentDTMFRelay))
 	req.SetBody(fmt.Appendf(nil, "Signal=%c\r\nDuration=%d\r\n", digit, duration.Milliseconds()))
@@ -230,4 +303,75 @@ func sendDTMF(ctx context.Context, dlg interface {
 		return fmt.Errorf("sip: info rejected with %d %s", res.StatusCode, res.Reason)
 	}
 	return nil
+}
+
+// sendReinvite sends an in-dialog INVITE with sdp, acknowledges a 2xx with
+// ACK, and returns the remote SDP answer.
+func sendReinvite(ctx context.Context, dlg dialogSender, target sip.Uri, sdp []byte, headers []sipstage.Header) ([]byte, error) {
+	req := sip.NewRequest(sip.INVITE, *target.Clone())
+	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	for _, h := range toHeaders(headers) {
+		req.AppendHeader(h)
+	}
+	req.SetBody(sdp)
+	res, err := dlg.Do(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("sip: reinvite: %w", err)
+	}
+	if !res.IsSuccess() {
+		return nil, &port.RejectedError{Code: res.StatusCode, Reason: res.Reason}
+	}
+	ack := sip.NewRequest(sip.ACK, *target.Clone())
+	if cseq := req.CSeq(); cseq != nil {
+		ack.AppendHeader(&sip.CSeqHeader{SeqNo: cseq.SeqNo, MethodName: sip.ACK})
+	}
+	if err := dlg.WriteRequest(ack); err != nil {
+		return nil, fmt.Errorf("sip: reinvite ack: %w", err)
+	}
+	return res.Body(), nil
+}
+
+// sendRefer sends an in-dialog RFC 3515 REFER request.
+func sendRefer(ctx context.Context, dlg dialogSender, target sip.Uri, referTo string, headers []sipstage.Header) error {
+	req := sip.NewRequest(sip.REFER, *target.Clone())
+	req.AppendHeader(sip.NewHeader("Refer-To", referTo))
+	for _, h := range toHeaders(headers) {
+		req.AppendHeader(h)
+	}
+	res, err := dlg.Do(ctx, req)
+	if err != nil {
+		return fmt.Errorf("sip: refer: %w", err)
+	}
+	if !res.IsSuccess() {
+		return &port.RejectedError{Code: res.StatusCode, Reason: res.Reason}
+	}
+	return nil
+}
+
+// sendRequest sends an arbitrary in-dialog SIP request and returns the response.
+func sendRequest(ctx context.Context, dlg dialogSender, target sip.Uri, in sipstage.SIPRequest) (sipstage.SIPResponse, error) {
+	method := sip.RequestMethod(strings.ToUpper(strings.TrimSpace(in.Method)))
+	if method == "" {
+		return sipstage.SIPResponse{}, fmt.Errorf("sip: method is required: %w", sipstage.ErrInvalidArgument)
+	}
+	req := sip.NewRequest(method, *target.Clone())
+	if in.ContentType != "" {
+		req.AppendHeader(sip.NewHeader("Content-Type", in.ContentType))
+	}
+	for _, h := range toHeaders(in.Headers) {
+		req.AppendHeader(h)
+	}
+	if in.Body != "" {
+		req.SetBody([]byte(in.Body))
+	}
+	res, err := dlg.Do(ctx, req)
+	if err != nil {
+		return sipstage.SIPResponse{}, fmt.Errorf("sip: %s: %w", method, err)
+	}
+	return sipstage.SIPResponse{
+		Code:    res.StatusCode,
+		Reason:  res.Reason,
+		Headers: headerMap(res),
+		Body:    string(res.Body()),
+	}, nil
 }
