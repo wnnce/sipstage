@@ -2,6 +2,7 @@ package audio
 
 import (
 	"bytes"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -192,6 +193,48 @@ func TestWAVRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, WAVFormat{Rate: Rate8k, Channels: 2}, format)
 	assert.Equal(t, samples, got)
+}
+
+type countingWriteSeeker struct {
+	io.WriteSeeker
+	writes int
+}
+
+func (c *countingWriteSeeker) Write(p []byte) (int, error) {
+	c.writes++
+	return c.WriteSeeker.Write(p)
+}
+
+// WAVWriter buffers small 20 ms frames into 64 KiB chunks so disk write
+// syscalls are orders of magnitude fewer than frame writes.
+func TestWAVWriterBufferedAndStereo(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "buffered.wav")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	cw := &countingWriteSeeker{WriteSeeker: f}
+
+	w, err := NewWAVWriter(cw, WAVFormat{Rate: Rate8k, Channels: 2})
+	require.NoError(t, err)
+	left := Tone(440, FrameDuration, Rate8k, 4000)
+	right := Tone(880, FrameDuration, Rate8k, 8000)
+	// 200 frames * 640 B = 128 KiB (> 2x buffer size).
+	for range 200 {
+		require.NoError(t, w.WriteStereo(left, right))
+	}
+	require.NoError(t, w.Close())
+	require.NoError(t, f.Close())
+
+	// 1 initial header + ~2 buffered flushes + 1 final header rewrite << 200.
+	assert.Less(t, cw.writes, 10, "small frames must be coalesced by bufio.Writer")
+
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	format, samples, err := ReadWAV(bytes.NewReader(raw))
+	require.NoError(t, err)
+	assert.Equal(t, WAVFormat{Rate: Rate8k, Channels: 2}, format)
+	require.Len(t, samples, 200*2*FrameSamples8k)
+	assert.Equal(t, left[5], samples[2*5], "left channel preserved")
+	assert.Equal(t, right[5], samples[2*5+1], "right channel preserved")
 }
 
 func TestReadWAVRejectsGarbage(t *testing.T) {

@@ -1,11 +1,13 @@
 package audio
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 )
 
 // WAV errors.
@@ -20,20 +22,26 @@ type WAVFormat struct {
 	Channels int
 }
 
-const wavHeaderSize = 44
+const (
+	wavHeaderSize = 44
+	wavBufSize    = 64 << 10 // 64 KiB (~1-2 s of stereo telephony audio per flush)
+)
 
-// WAVWriter writes interleaved 16-bit PCM to a WAV file. Sizes in the header
-// are filled in by Close, so the destination must be seekable.
+// WAVWriter writes interleaved 16-bit PCM to a WAV file using an internal
+// buffered writer so small 20 ms frames do not trigger a write syscall each.
+// Sizes in the header are filled in by Close, so the destination must be
+// seekable.
 type WAVWriter struct {
 	w      io.WriteSeeker
+	bw     *bufio.Writer
 	format WAVFormat
 	bytes  uint32
 	buf    []byte
 }
 
-// NewWAVWriter writes a provisional header and returns a writer.
+// NewWAVWriter writes a provisional header and returns a buffered writer.
 func NewWAVWriter(w io.WriteSeeker, format WAVFormat) (*WAVWriter, error) {
-	ww := &WAVWriter{w: w, format: format}
+	ww := &WAVWriter{w: w, bw: bufio.NewWriterSize(w, wavBufSize), format: format}
 	if err := ww.writeHeader(); err != nil {
 		return nil, err
 	}
@@ -43,12 +51,47 @@ func NewWAVWriter(w io.WriteSeeker, format WAVFormat) (*WAVWriter, error) {
 // Write appends interleaved samples.
 func (w *WAVWriter) Write(samples []int16) error {
 	w.buf = EncodePCM16LE(w.buf[:0], samples)
-	n, err := w.w.Write(w.buf)
-	w.bytes += uint32(n) //nolint:gosec // G115: n is bounded by len(buf)
+	return w.WriteRaw(w.buf)
+}
+
+// WriteStereo interleaves left and right channels directly into little-endian
+// PCM16 bytes and appends them to the buffered writer in one pass. If left is
+// shorter than right, the missing tail is filled with silence.
+func (w *WAVWriter) WriteStereo(left, right []int16) error {
+	w.buf = EncodeStereoPCM16LE(w.buf[:0], left, right)
+	return w.WriteRaw(w.buf)
+}
+
+// WriteRaw appends already-encoded little-endian 16-bit PCM bytes.
+func (w *WAVWriter) WriteRaw(pcmLE []byte) error {
+	n, err := w.bw.Write(pcmLE)
+	w.bytes += uint32(n) //nolint:gosec // G115: n is bounded by len(pcmLE)
 	if err != nil {
 		return fmt.Errorf("audio: write wav: %w", err)
 	}
 	return nil
+}
+
+// EncodeStereoPCM16LE interleaves left and right samples as little-endian
+// PCM16 and appends them to dst. Missing samples in left are zero-filled.
+func EncodeStereoPCM16LE(dst []byte, left, right []int16) []byte {
+	n := len(right)
+	if n == 0 {
+		return dst
+	}
+	start := len(dst)
+	dst = slices.Grow(dst, 4*n)[:start+4*n]
+	out := dst[start:]
+	common := min(len(left), n)
+	for i := range common {
+		binary.LittleEndian.PutUint16(out[4*i:], uint16(left[i]))    //nolint:gosec // G115: PCM16 bit pattern
+		binary.LittleEndian.PutUint16(out[4*i+2:], uint16(right[i])) //nolint:gosec // G115: PCM16 bit pattern
+	}
+	for i := common; i < n; i++ {
+		binary.LittleEndian.PutUint16(out[4*i:], 0)
+		binary.LittleEndian.PutUint16(out[4*i+2:], uint16(right[i])) //nolint:gosec // G115: PCM16 bit pattern
+	}
+	return dst
 }
 
 // Duration returns the length of audio written so far.
@@ -56,9 +99,12 @@ func (w *WAVWriter) Duration() float64 {
 	return float64(w.bytes) / float64(2*w.format.Channels*w.format.Rate)
 }
 
-// Close rewrites the header with the final sizes. It does not close the
-// underlying writer.
+// Close flushes buffered audio and rewrites the header with the final sizes.
+// It does not close the underlying writer.
 func (w *WAVWriter) Close() error {
+	if err := w.bw.Flush(); err != nil {
+		return fmt.Errorf("audio: flush wav: %w", err)
+	}
 	if _, err := w.w.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("audio: seek wav header: %w", err)
 	}
