@@ -112,6 +112,22 @@ func (s *session) Release(ctx context.Context, number string) error {
 	return err
 }
 
+// Register implements sipstage.Session.
+func (s *session) Register(ctx context.Context, req sipstage.RegisterRequest) (sipstage.Registration, error) {
+	var r sipstage.Registration
+	ack, err := s.do(ctx, &protocol.RegisterCmd{Request: req})
+	if err == nil {
+		err = ack.DecodeResult(&r)
+	}
+	return r, err
+}
+
+// Unregister implements sipstage.Session.
+func (s *session) Unregister(ctx context.Context, id string) error {
+	_, err := s.do(ctx, &protocol.UnregisterCmd{ID: id})
+	return err
+}
+
 // Events implements sipstage.Session.
 func (s *session) Events(ctx context.Context, afterSeq uint64) iter.Seq[sipstage.Event] {
 	return s.events.Subscribe(ctx, afterSeq)

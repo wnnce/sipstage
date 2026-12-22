@@ -14,19 +14,32 @@ import (
 	"github.com/wnnce/sipstage/pkg/sipstage"
 )
 
+const supportedAllow = "INVITE, ACK, BYE, CANCEL, OPTIONS, UPDATE, INFO, REFER, MESSAGE"
+
 // Dialog is one inbound INVITE dialog. It implements port.InboundDialog.
 type Dialog struct {
 	traceBuffer
 	handlers
 
-	req  *sip.Request
-	dlg  *sipgo.DialogServerSession
-	info sipstage.CallInfo
-	log  *slog.Logger
+	req               *sip.Request
+	dlg               *sipgo.DialogServerSession
+	info              sipstage.CallInfo
+	cfg               Config
+	timerSpec         sessionTimerSpec
+	remoteAllowUpdate bool
+	log               *slog.Logger
 }
 
-func newDialog(req *sip.Request, dlg *sipgo.DialogServerSession, log *slog.Logger) *Dialog {
-	d := &Dialog{req: req, dlg: dlg, info: describe(req), log: log}
+func newDialog(req *sip.Request, dlg *sipgo.DialogServerSession, cfg Config, timerSpec sessionTimerSpec, log *slog.Logger) *Dialog {
+	d := &Dialog{
+		req:               req,
+		dlg:               dlg,
+		info:              describe(req),
+		cfg:               cfg,
+		timerSpec:         timerSpec,
+		remoteAllowUpdate: allowUpdate(req),
+		log:               log,
+	}
 	d.transport = d.info.Transport
 	// The INVITE was read before the dialog existed, so it is added here.
 	d.record("rx", req.Source(), req.String())
@@ -59,11 +72,37 @@ func (d *Dialog) EarlyMedia(sdp []byte, headers []sipstage.Header) error {
 
 // Answer implements port.InboundDialog. It returns once the ACK arrives.
 func (d *Dialog) Answer(sdp []byte, headers []sipstage.Header) error {
-	hdrs := append(toHeaders(headers), sip.NewHeader("Content-Type", "application/sdp"))
+	hdrs := append(toHeaders(headers),
+		sip.NewHeader("Content-Type", "application/sdp"),
+		sip.NewHeader("Allow", supportedAllow),
+	)
+	hdrs = appendTimerHeaders(hdrs, d.timerSpec)
 	if err := d.dlg.Respond(200, "OK", sdp, hdrs...); err != nil {
 		return fmt.Errorf("sip: answer: %w", err)
 	}
+	if d.timerSpec.active() {
+		d.startTimer(d.timerSpec)
+	}
 	return nil
+}
+
+func (d *Dialog) startTimer(spec sessionTimerSpec) {
+	st := startSessionTimer(
+		d.dlg.Context(),
+		spec.interval,
+		spec.refresher == "uas",
+		d.log,
+		func(ctx context.Context, interval time.Duration) (time.Duration, bool, error) {
+			return sendSessionRefresh(
+				ctx, d.dlg, d.req.Contact().Address, "uas",
+				interval, effectiveMinSE(d.cfg), d.remoteAllowUpdate, d.get().LocalSDP,
+			)
+		},
+		func(ctx context.Context) {
+			_ = d.Bye(ctx, nil)
+		},
+	)
+	d.timer.Store(st)
 }
 
 // Bye implements port.InboundDialog.

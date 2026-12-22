@@ -63,6 +63,12 @@ type Session interface {
 	Reserve(ctx context.Context, req ReserveRequest) (Reservation, error)
 	// Release frees a number held by this session.
 	Release(ctx context.Context, number string) error
+	// Register binds an external SIP registrar account to this session and
+	// keeps the registration renewed until Unregister or session close.
+	// Inbound INVITEs addressed to the registered contact route to this session.
+	Register(ctx context.Context, req RegisterRequest) (Registration, error)
+	// Unregister sends a deregistration (Expires: 0) and removes a registration.
+	Unregister(ctx context.Context, id string) error
 	// Events yields events with a sequence number above afterSeq, in order.
 	// The sequence ends when ctx is done or the session is closed.
 	Events(ctx context.Context, afterSeq uint64) iter.Seq[Event]
@@ -97,14 +103,52 @@ type Reservation struct {
 	Labels    map[string]string `json:"labels,omitempty"`
 }
 
+// RegisterRequest registers a SIP Address-of-Record (AOR) with a registrar.
+type RegisterRequest struct {
+	// AOR is the SIP Address-of-Record to register, e.g. "sip:1001@pbx.example.com".
+	// Used for To and From headers; also identifies the registrar when Registrar is empty.
+	AOR string `json:"aor"`
+	// Registrar is an optional registrar SIP URI (e.g. "sip:pbx.example.com:5060;transport=tcp").
+	// Defaults to the scheme and host of AOR.
+	Registrar string `json:"registrar,omitempty"`
+	// Proxy is an optional outbound proxy SIP URI (loose-routed via Route header).
+	// When set, Proxy selects the transport and is checked against dial_targets.
+	Proxy string `json:"proxy,omitempty"`
+	// Username and Password answer 401/407 Digest challenges. Username defaults to AOR's user.
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+	// Expires is the requested registration lifetime (default 60s).
+	Expires time.Duration `json:"expires,omitempty"`
+	// Headers are added to each REGISTER request.
+	Headers []Header `json:"headers,omitempty"`
+}
+
+// Registration describes an active SIP registration held by a session.
+type Registration struct {
+	ID          string        `json:"id"`
+	AOR         string        `json:"aor"`
+	Registrar   string        `json:"registrar"`
+	ContactUser string        `json:"contact_user"`
+	Transport   string        `json:"transport"`
+	Expires     time.Duration `json:"expires"`
+	ExpiresAt   time.Time     `json:"expires_at"`
+}
+
 // DialRequest describes an outbound call.
 type DialRequest struct {
 	// Target is the SIP URI to call, e.g. "sip:echo-test@198.51.100.187:5060".
 	// Add ";transport=tcp" or ";transport=tls" (or use "sips:") to call over
-	// TCP or TLS; the platform must listen on that transport. The host must
-	// be in the caller's dial targets.
+	// TCP or TLS; the platform must listen on that transport. The host (or
+	// Proxy's host, when Proxy is set) must be in the caller's dial targets.
 	Target string `json:"target"`
-	// From is the user part of the From URI. Defaults to "sipstage".
+	// Proxy is an optional outbound proxy SIP URI (e.g.
+	// "sip:198.51.100.10:5060;transport=tcp"). When set, the INVITE is sent
+	// to the proxy with a loose-routing Route header while Request-URI keeps
+	// Target. Proxy selects the SIP transport and is checked against
+	// dial_targets.
+	Proxy string `json:"proxy,omitempty"`
+	// From is the user part, "user@domain", or full SIP URI of the From
+	// header. Defaults to "sipstage" at the transport's public address.
 	From string `json:"from,omitempty"`
 	// DisplayName is the From display name.
 	DisplayName string `json:"display_name,omitempty"`

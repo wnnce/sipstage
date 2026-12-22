@@ -9,8 +9,6 @@ offers.
 - Other languages implement the WebSocket protocol below. `pkg/protocol` is the
   reference frame codec.
 
-Items marked *planned* are not implemented yet.
-
 ## 1. Connections and sessions
 
 - Endpoint: `GET /v1/ws` with `Authorization: Bearer <token>` and
@@ -140,7 +138,9 @@ All durations in JSON are integer nanoseconds.
 | `session.close` | none | none; the session ends and the connection closes |
 | `number.reserve` | `{"number"?, "ttl"?, "max_calls"?, "labels"?}` | the reservation |
 | `number.release` | `{"number"}` | none |
-| `call.dial` | `{"target", "from"?, "display_name"?, "headers"?, "timeout"?, "username"?, "password"?, "srtp"?}` | the call (`direction: outbound`) |
+| `registration.register` | `{"aor", "registrar"?, "proxy"?, "username"?, "password"?, "expires"?, "headers"?}` | the registration (`id`, `aor`, `registrar`, `contact_user`, `transport`, `expires`, `expires_at`) |
+| `registration.unregister` | `{"id"}` | none |
+| `call.dial` | `{"target", "proxy"?, "from"?, "display_name"?, "headers"?, "timeout"?, "username"?, "password"?, "srtp"?}` | the call (`direction: outbound`) |
 
 Session options:
 
@@ -162,14 +162,20 @@ Codec rules:
 
 Dialing:
 - `target` looks like `sip:1000@198.51.100.10:5060`.
+- `proxy` is an optional outbound proxy SIP URI (e.g. `sip:198.51.100.10:5060;transport=tcp`).
+  When set, the INVITE carries a loose-routing `Route` header to the proxy
+  while `Request-URI` stays `target`; the proxy selects the transport and is
+  checked against `dial_targets`.
+- `from` accepts a user part (`"alice"`), `"user@domain"`, or a full `sip:` /
+  `sips:` URI.
 - UDP is the default. `;transport=tcp`, `;transport=tls` or a `sips:` URI
   selects TCP or TLS. The platform must be listening on that transport,
   otherwise the result is `invalid_argument`.
 - `srtp` is `off`, `optional` or `required` and overrides the transport's
   setting. If the answer doesn't match, the call is hung up and the end cause
   explains why.
-- The target host must be within the token's `dial_targets`, otherwise
-  `dial_forbidden`.
+- The next-hop host (`proxy` when set, otherwise `target`) must be within the
+  token's `dial_targets`, otherwise `dial_forbidden`.
 - `timeout` is how long to wait for an answer (default 60 s). After that the
   platform sends CANCEL and the call ends with `no_answer`.
 - On 401 or 407 the platform answers the digest challenge with `username` and
@@ -182,6 +188,17 @@ Reservations:
 - `ttl` defaults to the platform default and is capped by the platform
   maximum.
 - After `max_calls` calls the number is released.
+
+Registrations:
+- `aor` is the SIP Address-of-Record (`sip:user@domain`). `registrar` defaults
+  to the host of `aor`; `proxy` optionally loose-routes through an outbound
+  proxy. The next-hop host must be within `dial_targets`.
+- The platform answers 401/407 Digest challenges (using `username`/`password`;
+  `username` defaults to the `aor` user), honors `423 Interval Too Brief` via
+  `Min-Expires`, and renews automatically before expiry until
+  `registration.unregister` or session close (which sends `Expires: 0`).
+- Inbound INVITEs addressed to the registration's `contact_user` (or
+  unambiguously to the `aor` user) route directly to the session.
 
 ### Call control
 
@@ -257,6 +274,9 @@ Every event is a JSON object with these common fields:
 | `events.gap` | `from`, `to`: sequence numbers skipped because the subscriber fell too far behind. The full log is available over REST. |
 | `number.reserved` | the reservation |
 | `number.released` | `number`, `reason`: `requested`, `expired`, `session_closed` or `max_calls` |
+| `registration.active` | `id`, `aor`, `registrar`, `contact_user`, `transport`, `expires`, `expires_at` |
+| `registration.failed` | `id`, `aor`, `code`, `reason`, `error`: a background renewal failed (retrying) |
+| `registration.ended` | `id`, `aor`, `reason`: `requested` or `session_closed` |
 | `call.incoming` | `id`, `direction`, `number`, `attempt`, `from`, `to`, `request_uri`, `sip_call_id`, `source`, `transport`, `headers`, `codecs` |
 | `call.dialing` | the same call information as `call.incoming`, with `direction: outbound` |
 | `call.progress` | `code`, `reason`: a 1xx received on an outbound call |

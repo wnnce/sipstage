@@ -59,6 +59,9 @@ type DialogHandlers struct {
 	Refer func(referTo string, headers map[string][]string)
 	// Request handles any other in-dialog SIP request and returns the response to send.
 	Request func(ctx context.Context, req InboundRequest) sipstage.SIPRespondRequest
+	// LocalSDP returns the call's current local SDP (reflecting hold state),
+	// used when refreshing a session timer with re-INVITE.
+	LocalSDP func() []byte
 }
 
 // InboundDialog is the SIP side of an inbound call.
@@ -86,11 +89,50 @@ type DialTarget struct {
 
 // Dialer places outbound calls.
 type Dialer interface {
-	// Target parses a target URI. A target that cannot be dialled returns
-	// an error wrapping sipstage.ErrInvalidArgument.
-	Target(uri string) (DialTarget, error)
+	// Target parses a target URI and optional outbound proxy URI, returning
+	// the effective next-hop host and transport. An invalid URI returns an
+	// error wrapping sipstage.ErrInvalidArgument.
+	Target(uri, proxy string) (DialTarget, error)
 	// Dial sends an INVITE carrying offer and returns once it is on its way.
 	Dial(ctx context.Context, req sipstage.DialRequest, offer []byte) (OutboundDialog, error)
+}
+
+// RegistrationOptions configures one SIP REGISTER loop managed by Registrar.
+type RegistrationOptions struct {
+	ID          string
+	ContactUser string
+	Request     sipstage.RegisterRequest
+	// OnActive is called after each successful background renewal.
+	OnActive func(expires time.Duration, expiresAt time.Time)
+	// OnFailed is called when a background renewal fails; the loop retries.
+	OnFailed func(code int, reason, errMsg string)
+}
+
+// RegistrationResult is the outcome of the initial REGISTER.
+type RegistrationResult struct {
+	Registrar string
+	Transport string
+	Expires   time.Duration
+	ExpiresAt time.Time
+}
+
+// Registration is one active SIP registration managed by the SIP adapter.
+type Registration interface {
+	// Unregister stops renewals and sends REGISTER with Expires: 0.
+	Unregister(ctx context.Context) error
+	// Done is closed once the renewal loop and deregistration finish.
+	Done() <-chan struct{}
+}
+
+// Registrar sends SIP REGISTER requests and maintains their renewals.
+type Registrar interface {
+	// RegisterTarget validates req's AOR, Registrar and Proxy and returns the
+	// effective next-hop host and transport for authorization.
+	RegisterTarget(req sipstage.RegisterRequest) (DialTarget, error)
+	// Register performs the initial REGISTER using callCtx and, on success,
+	// runs background renewals bound to regCtx until regCtx is cancelled or
+	// Unregister is called.
+	Register(regCtx, callCtx context.Context, opts RegistrationOptions) (Registration, RegistrationResult, error)
 }
 
 // OutboundDialog is the SIP side of an outbound call.
@@ -162,6 +204,8 @@ type Media interface {
 	HoldOffer(hold bool) ([]byte, error)
 	// ApplyHold updates local hold state after a hold/unhold re-INVITE succeeds.
 	ApplyHold(hold bool, localOffer []byte)
+	// LocalSDP returns the call's current local SDP.
+	LocalSDP() []byte
 	// Start begins sending and receiving RTP.
 	Start()
 	Codec() string

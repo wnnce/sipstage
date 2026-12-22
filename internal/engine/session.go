@@ -212,6 +212,20 @@ func (s *Session) waitClose() {
 			Reason:      sipstage.ReleaseClosed,
 		})
 	}
+	regs := s.engine.registrations.removeSession(s.id)
+	if len(regs) > 0 {
+		unregCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), byeTimeout)
+		for _, r := range regs {
+			_ = r.handle.Unregister(unregCtx)
+			s.emit(&sipstage.RegistrationEnded{
+				EventHeader: sipstage.EventHeader{At: s.now()},
+				ID:          r.info.ID,
+				AOR:         r.info.AOR,
+				Reason:      sipstage.ReleaseClosed,
+			})
+		}
+		cancel()
+	}
 	s.events.Close()
 	s.engine.removeSession(s.id)
 	s.log().InfoContext(s.ctx, "session closed",

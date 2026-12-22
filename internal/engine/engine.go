@@ -101,11 +101,12 @@ type Engine struct {
 	cancel context.CancelCauseFunc
 	wg     sync.WaitGroup
 
-	cfg      Config
-	deps     Deps
-	log      *slog.Logger
-	numbers  *numberTable
-	observer *observerFeed // nil without an observer
+	cfg           Config
+	deps          Deps
+	log           *slog.Logger
+	numbers       *numberTable
+	registrations *regTable
+	observer      *observerFeed // nil without an observer
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -132,14 +133,15 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	e := &Engine{
-		ctx:        ctx,
-		cancel:     cancel,
-		cfg:        cfg,
-		deps:       deps,
-		log:        deps.Logger,
-		numbers:    newNumberTable(cfg.Numbers),
-		sessions:   make(map[string]*Session),
-		callsEnded: make(map[string]*atomic.Uint64),
+		ctx:           ctx,
+		cancel:        cancel,
+		cfg:           cfg,
+		deps:          deps,
+		log:           deps.Logger,
+		numbers:       newNumberTable(cfg.Numbers),
+		registrations: newRegTable(),
+		sessions:      make(map[string]*Session),
+		callsEnded:    make(map[string]*atomic.Uint64),
 	}
 	for _, cause := range allCauses {
 		e.callsEnded[cause] = new(atomic.Uint64)
@@ -205,7 +207,14 @@ func (e *Engine) HandleInvite(d port.InboundDialog) {
 	ctx := logging.WithAttrs(e.ctx,
 		slog.String("number", info.Number), slog.String("sip_call_id", info.SIPCallID))
 
-	sessionID, attempt, exhausted, ok := e.numbers.route(info.Number)
+	sessionID, attempt, ok := e.registrations.routeContact(info.Number)
+	exhausted := false
+	if !ok {
+		sessionID, attempt, exhausted, ok = e.numbers.route(info.Number)
+	}
+	if !ok {
+		sessionID, attempt, ok = e.registrations.routeAORUser(info.Number)
+	}
 	if !ok {
 		e.unexpectedCalls.Add(1)
 		e.log.WarnContext(ctx, "unexpected call: number not reserved",

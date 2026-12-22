@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -264,6 +265,16 @@ func (s *Server) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		s.log.InfoContext(ctx, "INVITE requires 100rel, refused")
 		return
 	}
+	timerSpec, tooSmall := negotiateUAS(req, s.cfg)
+	if tooSmall > 0 {
+		res := sip.NewResponseFromRequest(req, 422, "Session Interval Too Small", nil)
+		res.AppendHeader(sip.NewHeader("Min-SE", strconv.FormatUint(uint64(durationSeconds(tooSmall)), 10)))
+		if err := tx.Respond(res); err != nil {
+			s.log.WarnContext(ctx, "send response failed", "code", 422, "err", err)
+		}
+		s.log.InfoContext(ctx, "INVITE Session-Expires too small, replied 422", "min_se", tooSmall)
+		return
+	}
 	t := s.transport(req.Transport())
 	if t == nil { // cannot happen: the request arrived on one of ours
 		s.reply(ctx, req, tx, 500, "Server Internal Error")
@@ -277,7 +288,7 @@ func (s *Server) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	defer func() { _ = dlg.Close() }()
 
-	d := newDialog(req, dlg, s.log)
+	d := newDialog(req, dlg, s.cfg, timerSpec, s.log)
 	unregister := traces.register(d.info.SIPCallID, s, &d.traceBuffer)
 	defer unregister()
 	defer s.establish(roleUAS, dlg.ID, &d.handlers)()

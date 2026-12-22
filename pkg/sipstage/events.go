@@ -26,32 +26,35 @@ func (h *EventHeader) Header() *EventHeader { return h }
 
 // Event kinds.
 const (
-	KindEventsGap        = "events.gap"
-	KindNumberReserved   = "number.reserved"
-	KindNumberReleased   = "number.released"
-	KindCallIncoming     = "call.incoming"
-	KindCallDialing      = "call.dialing"
-	KindCallProgress     = "call.progress"
-	KindCallEarlyMedia   = "call.early_media"
-	KindCallAnswered     = "call.answered"
-	KindCallReoffer      = "call.reoffer"
-	KindCallRefer        = "call.refer"
-	KindCallRequest      = "call.request"
-	KindCallEnded        = "call.ended"
-	KindSIPRx            = "sip.rx"
-	KindSIPTx            = "sip.tx"
-	KindMediaFirstRx     = "media.first_rx"
-	KindMediaFirstTx     = "media.first_tx"
-	KindMediaMark        = "media.mark"
-	KindMediaSpeechStart = "media.speech_start"
-	KindMediaSpeechStop  = "media.speech_stop"
-	KindMediaStats       = "media.stats"
-	KindMediaUnderrun    = "media.underrun"
-	KindMediaTimeout     = "media.timeout"
-	KindMediaPlayDone    = "media.play_done"
-	KindMediaDTMFRx      = "media.dtmf_rx"
-	KindMediaDTMFTx      = "media.dtmf_tx"
-	KindRecordingReady   = "recording.ready"
+	KindEventsGap          = "events.gap"
+	KindNumberReserved     = "number.reserved"
+	KindNumberReleased     = "number.released"
+	KindRegistrationActive = "registration.active"
+	KindRegistrationFailed = "registration.failed"
+	KindRegistrationEnded  = "registration.ended"
+	KindCallIncoming       = "call.incoming"
+	KindCallDialing        = "call.dialing"
+	KindCallProgress       = "call.progress"
+	KindCallEarlyMedia     = "call.early_media"
+	KindCallAnswered       = "call.answered"
+	KindCallReoffer        = "call.reoffer"
+	KindCallRefer          = "call.refer"
+	KindCallRequest        = "call.request"
+	KindCallEnded          = "call.ended"
+	KindSIPRx              = "sip.rx"
+	KindSIPTx              = "sip.tx"
+	KindMediaFirstRx       = "media.first_rx"
+	KindMediaFirstTx       = "media.first_tx"
+	KindMediaMark          = "media.mark"
+	KindMediaSpeechStart   = "media.speech_start"
+	KindMediaSpeechStop    = "media.speech_stop"
+	KindMediaStats         = "media.stats"
+	KindMediaUnderrun      = "media.underrun"
+	KindMediaTimeout       = "media.timeout"
+	KindMediaPlayDone      = "media.play_done"
+	KindMediaDTMFRx        = "media.dtmf_rx"
+	KindMediaDTMFTx        = "media.dtmf_tx"
+	KindRecordingReady     = "recording.ready"
 )
 
 // EventsGap tells a subscriber that events From..To were dropped because it
@@ -80,6 +83,30 @@ const (
 type NumberReleased struct {
 	EventHeader
 	Number string `json:"number"`
+	Reason string `json:"reason"`
+}
+
+// RegistrationActive reports a successful initial registration or renewal.
+type RegistrationActive struct {
+	EventHeader
+	Registration
+}
+
+// RegistrationFailed reports a failed background registration renewal.
+type RegistrationFailed struct {
+	EventHeader
+	ID     string `json:"id"`
+	AOR    string `json:"aor"`
+	Code   int    `json:"code,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+// RegistrationEnded reports that a registration was removed.
+type RegistrationEnded struct {
+	EventHeader
+	ID     string `json:"id"`
+	AOR    string `json:"aor"`
 	Reason string `json:"reason"`
 }
 
@@ -302,6 +329,15 @@ func (*NumberReserved) Kind() string { return KindNumberReserved }
 func (*NumberReleased) Kind() string { return KindNumberReleased }
 
 // Kind implements Event.
+func (*RegistrationActive) Kind() string { return KindRegistrationActive }
+
+// Kind implements Event.
+func (*RegistrationFailed) Kind() string { return KindRegistrationFailed }
+
+// Kind implements Event.
+func (*RegistrationEnded) Kind() string { return KindRegistrationEnded }
+
+// Kind implements Event.
 func (*CallIncoming) Kind() string { return KindCallIncoming }
 
 // Kind implements Event.
@@ -387,6 +423,12 @@ func NewEvent(kind string) (Event, bool) {
 		return &NumberReserved{}, true
 	case KindNumberReleased:
 		return &NumberReleased{}, true
+	case KindRegistrationActive:
+		return &RegistrationActive{}, true
+	case KindRegistrationFailed:
+		return &RegistrationFailed{}, true
+	case KindRegistrationEnded:
+		return &RegistrationEnded{}, true
 	case KindCallIncoming:
 		return &CallIncoming{}, true
 	case KindCallDialing:
