@@ -11,6 +11,7 @@ import (
 type Deps struct {
 	Media      port.MediaFactory
 	Dialer     port.Dialer
+	Registrar  port.Registrar
 	Assets     port.AssetStore
 	Recordings port.RecordingStore
 	Observer   port.Observer

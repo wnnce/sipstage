@@ -94,6 +94,44 @@ type Dialer interface {
 	Dial(ctx context.Context, req sipstage.DialRequest, offer []byte) (OutboundDialog, error)
 }
 
+// RegistrationOptions configures one SIP REGISTER loop managed by Registrar.
+type RegistrationOptions struct {
+	ID          string
+	ContactUser string
+	Request     sipstage.RegisterRequest
+	// OnActive is called after each successful background renewal.
+	OnActive func(expires time.Duration, expiresAt time.Time)
+	// OnFailed is called when a background renewal fails; the loop retries.
+	OnFailed func(code int, reason, errMsg string)
+}
+
+// RegistrationResult is the outcome of the initial REGISTER.
+type RegistrationResult struct {
+	Registrar string
+	Transport string
+	Expires   time.Duration
+	ExpiresAt time.Time
+}
+
+// Registration is one active SIP registration managed by the SIP adapter.
+type Registration interface {
+	// Unregister stops renewals and sends REGISTER with Expires: 0.
+	Unregister(ctx context.Context) error
+	// Done is closed once the renewal loop and deregistration finish.
+	Done() <-chan struct{}
+}
+
+// Registrar sends SIP REGISTER requests and maintains their renewals.
+type Registrar interface {
+	// RegisterTarget validates req's AOR, Registrar and Proxy and returns the
+	// effective next-hop host and transport for authorization.
+	RegisterTarget(req sipstage.RegisterRequest) (DialTarget, error)
+	// Register performs the initial REGISTER using callCtx and, on success,
+	// runs background renewals bound to regCtx until regCtx is cancelled or
+	// Unregister is called.
+	Register(regCtx, callCtx context.Context, opts RegistrationOptions) (Registration, RegistrationResult, error)
+}
+
 // OutboundDialog is the SIP side of an outbound call.
 type OutboundDialog interface {
 	Dialog

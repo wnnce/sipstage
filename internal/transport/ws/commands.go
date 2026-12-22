@@ -27,6 +27,10 @@ func (c *conn) execute(cmd protocol.Command) (any, error) {
 		return s.Reserve(c.ctx, m.Request)
 	case *protocol.ReleaseNumberCmd:
 		return nil, s.Release(c.ctx, m.Number)
+	case *protocol.RegisterCmd:
+		return s.Register(c.ctx, m.Request)
+	case *protocol.UnregisterCmd:
+		return nil, s.Unregister(c.ctx, m.ID)
 	case *protocol.DialCallCmd:
 		call, err := s.Dial(c.ctx, m.Request)
 		if err != nil {

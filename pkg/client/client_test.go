@@ -672,3 +672,33 @@ func TestSIPCallControlPrimitives(t *testing.T) {
 		<-out.Done()
 	})
 }
+
+func TestSessionRegisterAndUnregisterOverWebSocket(t *testing.T) {
+	regSrv := siptest.NewRegistrar(t)
+	p := startServer(t)
+
+	s, err := client.New(p.ws, token, client.WithProtocol(protocol.NewJSONV1)).Open(t.Context(), sipstage.SessionOptions{Audio: sipstage.AudioNone})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	events := record(s)
+
+	reg, err := s.Register(t.Context(), sipstage.RegisterRequest{
+		AOR:     "sip:3001@pbx.example.com",
+		Proxy:   "sip:" + regSrv.Addr,
+		Expires: 30 * time.Second,
+	})
+	require.NoError(t, err)
+	assert.NotEmpty(t, reg.ID)
+	assert.Equal(t, "sip:3001@pbx.example.com", reg.AOR)
+	events.waitFor(t, sipstage.KindRegistrationActive)
+
+	require.NoError(t, s.Unregister(t.Context(), reg.ID))
+	ended := events.waitFor(t, sipstage.KindRegistrationEnded).(*sipstage.RegistrationEnded)
+	assert.Equal(t, reg.ID, ended.ID)
+	assert.Equal(t, sipstage.ReleaseRequested, ended.Reason)
+	select {
+	case <-regSrv.Unregistered():
+	case <-time.After(3 * time.Second):
+		t.Fatal("unregister did not send Expires: 0")
+	}
+}

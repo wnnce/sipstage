@@ -76,6 +76,8 @@ func TestCommandRoundTrip(t *testing.T) {
 		&CloseSessionCmd{CommandHeader: CommandHeader{ID: "3"}},
 		&ReserveNumberCmd{CommandHeader: CommandHeader{ID: "4"}, Request: sipstage.ReserveRequest{Number: "9001", MaxCalls: 2}},
 		&ReleaseNumberCmd{CommandHeader: CommandHeader{ID: "5"}, Number: "9001"},
+		&RegisterCmd{CommandHeader: CommandHeader{ID: "5a"}, Request: sipstage.RegisterRequest{AOR: "sip:1001@pbx.example.com", Proxy: "sip:198.51.100.10:5060", Expires: 60 * time.Second}},
+		&UnregisterCmd{CommandHeader: CommandHeader{ID: "5b"}, ID: "r_1"},
 		&DialCallCmd{CommandHeader: CommandHeader{ID: "6"}, Request: sipstage.DialRequest{Target: "sip:100@example.com"}},
 		&RingCallCmd{CommandHeader: CommandHeader{ID: "7", CallID: "c_1"}, Headers: []sipstage.Header{{Name: "X-A", Value: "1"}}},
 		&EarlyMediaCallCmd{CommandHeader: CommandHeader{ID: "8", CallID: "c_1"}},

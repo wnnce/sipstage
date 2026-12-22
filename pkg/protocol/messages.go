@@ -24,31 +24,33 @@ var (
 
 // Command names shared by JSON-based codecs.
 const (
-	CmdSessionOpen   = "session.open"
-	CmdSessionResume = "session.resume"
-	CmdSessionClose  = "session.close"
-	CmdNumberReserve = "number.reserve"
-	CmdNumberRelease = "number.release"
-	CmdCallDial      = "call.dial"
-	CmdCallRing      = "call.ring"
-	CmdCallEarly     = "call.early_media"
-	CmdCallAnswer    = "call.answer"
-	CmdCallReject    = "call.reject"
-	CmdCallIgnore    = "call.ignore"
-	CmdCallChallenge = "call.challenge"
-	CmdCallHold      = "call.hold"
-	CmdCallUnhold    = "call.unhold"
-	CmdCallRefer     = "call.refer"
-	CmdCallRequest   = "call.request"
-	CmdCallRespond   = "call.respond"
-	CmdCallHangup    = "call.hangup"
-	CmdMediaMark     = "media.mark"
-	CmdMediaClear    = "media.clear"
-	CmdMediaPlay     = "media.play"
-	CmdSpeechDetect  = "media.speech_detect"
-	CmdRecordStart   = "media.record_start"
-	CmdRecordStop    = "media.record_stop"
-	CmdMediaDTMF     = "media.dtmf"
+	CmdSessionOpen            = "session.open"
+	CmdSessionResume          = "session.resume"
+	CmdSessionClose           = "session.close"
+	CmdNumberReserve          = "number.reserve"
+	CmdNumberRelease          = "number.release"
+	CmdRegistrationRegister   = "registration.register"
+	CmdRegistrationUnregister = "registration.unregister"
+	CmdCallDial               = "call.dial"
+	CmdCallRing               = "call.ring"
+	CmdCallEarly              = "call.early_media"
+	CmdCallAnswer             = "call.answer"
+	CmdCallReject             = "call.reject"
+	CmdCallIgnore             = "call.ignore"
+	CmdCallChallenge          = "call.challenge"
+	CmdCallHold               = "call.hold"
+	CmdCallUnhold             = "call.unhold"
+	CmdCallRefer              = "call.refer"
+	CmdCallRequest            = "call.request"
+	CmdCallRespond            = "call.respond"
+	CmdCallHangup             = "call.hangup"
+	CmdMediaMark              = "media.mark"
+	CmdMediaClear             = "media.clear"
+	CmdMediaPlay              = "media.play"
+	CmdSpeechDetect           = "media.speech_detect"
+	CmdRecordStart            = "media.record_start"
+	CmdRecordStop             = "media.record_stop"
+	CmdMediaDTMF              = "media.dtmf"
 )
 
 // Special message types.
@@ -165,6 +167,16 @@ type (
 		CommandHeader
 		Number string
 	}
+	// RegisterCmd registers a SIP AOR with an external registrar.
+	RegisterCmd struct {
+		CommandHeader
+		Request sipstage.RegisterRequest
+	}
+	// UnregisterCmd removes an active SIP registration.
+	UnregisterCmd struct {
+		CommandHeader
+		ID string
+	}
 	// DialCallCmd places an outbound call.
 	DialCallCmd struct {
 		CommandHeader
@@ -280,6 +292,12 @@ func (*ReserveNumberCmd) CommandName() string { return CmdNumberReserve }
 func (*ReleaseNumberCmd) CommandName() string { return CmdNumberRelease }
 
 // CommandName implements Command.
+func (*RegisterCmd) CommandName() string { return CmdRegistrationRegister }
+
+// CommandName implements Command.
+func (*UnregisterCmd) CommandName() string { return CmdRegistrationUnregister }
+
+// CommandName implements Command.
 func (*DialCallCmd) CommandName() string { return CmdCallDial }
 
 // CommandName implements Command.
@@ -365,6 +383,10 @@ type wireNumberRelease struct {
 	Number string `json:"number"`
 }
 
+type wireUnregister struct {
+	ID string `json:"id"`
+}
+
 type wireCallResponse struct {
 	Headers []sipstage.Header `json:"headers,omitempty"`
 }
@@ -423,6 +445,10 @@ func marshalCommandJSON(cmd Command) ([]byte, error) {
 		params = c.Request
 	case *ReleaseNumberCmd:
 		params = wireNumberRelease{Number: c.Number}
+	case *RegisterCmd:
+		params = c.Request
+	case *UnregisterCmd:
+		params = wireUnregister{ID: c.ID}
 	case *DialCallCmd:
 		params = c.Request
 	case *RingCallCmd:
@@ -501,6 +527,15 @@ func decodeWireCommand(wc wireCommand) (Command, error) {
 			return nil, err
 		}
 		return &ReleaseNumberCmd{CommandHeader: hdr, Number: p.Number}, nil
+	case CmdRegistrationRegister:
+		cmd := &RegisterCmd{CommandHeader: hdr}
+		return cmd, decodeJSONParams(wc.Type, wc.Params, &cmd.Request)
+	case CmdRegistrationUnregister:
+		var p wireUnregister
+		if err := decodeJSONParams(wc.Type, wc.Params, &p); err != nil {
+			return nil, err
+		}
+		return &UnregisterCmd{CommandHeader: hdr, ID: p.ID}, nil
 	case CmdCallDial:
 		cmd := &DialCallCmd{CommandHeader: hdr}
 		return cmd, decodeJSONParams(wc.Type, wc.Params, &cmd.Request)

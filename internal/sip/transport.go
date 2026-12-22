@@ -22,6 +22,7 @@ type transport struct {
 	public netip.AddrPort // advertised in Via, Contact and From
 
 	contact       sip.ContactHeader        // sent in our requests and 2xx responses
+	client        *sipgo.Client            // non-dialog requests (REGISTER)
 	dialogs       *sipgo.DialogServerCache // calls we receive
 	clientDialogs *sipgo.DialogClientCache // calls we place
 	socket        socket
@@ -145,6 +146,7 @@ func (s *Server) newTransport(name string, sock socket) (*transport, error) {
 		addr:          sock.addr,
 		public:        public,
 		contact:       contact,
+		client:        client,
 		dialogs:       sipgo.NewDialogServerCache(client, contact),
 		clientDialogs: sipgo.NewDialogClientCache(client, contact),
 		socket:        sock,

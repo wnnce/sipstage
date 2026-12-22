@@ -61,6 +61,7 @@ func Start(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, erro
 	eng, err := engine.New(ctx, cfg.Engine(), engine.Deps{
 		Media:      mediaFactory,
 		Dialer:     sipServer,
+		Registrar:  sipServer,
 		Assets:     assets,
 		Recordings: recordings,
 		Observer:   history,

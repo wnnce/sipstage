@@ -12,6 +12,7 @@ var (
 	_ port.InboundDialog  = (*sip.Dialog)(nil)
 	_ port.OutboundDialog = (*sip.OutDialog)(nil)
 	_ port.Dialer         = (*sip.Server)(nil)
+	_ port.Registrar      = (*sip.Server)(nil)
 	_ port.MediaFactory   = (*media.Factory)(nil)
 	_ port.Media          = (*media.Session)(nil)
 	_ port.AssetStore     = (*store.Assets)(nil)
