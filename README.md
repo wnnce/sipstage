@@ -23,17 +23,23 @@ consumer's job.
 ## Features
 
 - **Both directions**
-  - *Inbound:* a session reserves a random or specific number, with a TTL and
-    an optional `max_calls` limit. INVITEs to that number are routed to the
-    session that holds it.
-  - *Outbound:* dial any `sip:` or `sips:` URI, with digest authentication
-    (401/407) and custom headers.
-- **Transports and encryption:** SIP over UDP, TCP and TLS. SDES-SRTP is
-  `off`, `optional` or `required`, set per transport and overridable per call.
+  - *Inbound:* a session reserves a random or specific number (with a TTL and
+    optional `max_calls` limit) or registers an AOR with an external SIP
+    registrar (`REGISTER` with 401/407 Digest auth, 423 `Min-Expires`, and
+    automatic renewal). INVITEs to that number or registered contact route to
+    the session.
+  - *Outbound:* dial any `sip:` or `sips:` URI, with optional outbound proxy
+    loose routing (`Route: <...;lr>`), custom `From` domain, digest
+    authentication (401/407), and custom headers.
+- **Transports and encryption:** SIP over UDP, TCP and TLS (with certificate
+  hot-reload on disk changes). SDES-SRTP is `off`, `optional` or `required`,
+  set per transport and overridable per call.
 - **Call control:** ring (180), early media (183 with SDP), answer, reject
-  (3xx–6xx), hang up (BYE/CANCEL), and automatic rejection of calls nobody
-  handles. Session refreshes by re-INVITE and UPDATE are supported. A session
-  can opt in to receive the raw SIP messages of its calls.
+  (3xx–6xx), ignore, digest challenge (401/407), hold/unhold, in-dialog
+  `REFER`, arbitrary in-dialog requests/responses, hang up (BYE/CANCEL), and
+  automatic rejection of unattended calls. Session refreshes by re-INVITE and
+  UPDATE and RFC 4028 Session Timers are supported. A session can opt in to
+  receive the raw SIP messages of its calls.
 - **Codecs:** G.711 (PCMA, PCMU) and G.722, in a per-session order of
   preference. G.722 is a pure Go implementation, verified bit-exact against
   FFmpeg.
@@ -55,8 +61,9 @@ consumer's job.
 ### Limitations
 
 - SRTP is SDES only (`RTP/SAVP`). DTLS-SRTP is refused.
-- A mid-call re-INVITE may only refresh the session. Any change of codec,
-  address or hold state gets 488.
+- A mid-call re-INVITE may refresh the session or toggle hold/unhold
+  (`sendonly`/`recvonly`/`inactive`/`sendrecv`). Changes of codec, address,
+  profile or SRTP key get 488.
 - Reliable provisional responses (PRACK, `100rel`) are not supported. An INVITE
   that requires them gets 420.
 - No Opus or G.729: both would need cgo, and the binary is static.
@@ -123,6 +130,7 @@ That path is git-ignored. Keep secrets in the environment, not in the file.
 | `sip.transports` | At most one listener each for `udp`, `tcp` and `tls`, with TLS files and the default `srtp` mode. |
 | `sip.public_ip`, `media.public_ip` | Addresses advertised in `Via`, `Contact`, `From` and SDP. |
 | `sip.allowed_sources` | CIDRs allowed to send INVITEs. On a public address, set it to your SBC's egress range; scanners probe SIP ports constantly. |
+| `sip.session_expires`, `sip.min_se` | Optional RFC 4028 SIP Session Timers interval and minimum (`0` disables active proposals). |
 | `media.port_min`, `media.port_max` | RTP/RTCP port range (default 20000–29999). |
 | `numbers`, `calls`, `storage` | Number prefix and TTL limits, call limits and timers, retention of recordings and history. |
 
@@ -200,9 +208,10 @@ for e := range s.Events(ctx, 0) {
 
 ### WebSocket and REST
 
-Clients in other languages speak the WebSocket protocol on `/v1/ws`: binary
-frames carrying JSON commands and events, plus raw audio. REST covers call
-history, event logs, recordings and assets. Both are specified in
+Clients in other languages speak the WebSocket protocol on `/v1/ws` using
+either `sipstage.v1` (binary frames with raw audio) or `sipstage.v1.json`
+(UTF-8 JSON text frames with base64 audio). REST covers call history, event
+logs, recordings and assets. Both are specified in
 [docs/protocol.md](docs/protocol.md). `pkg/protocol` is the reference codec.
 
 ## Development

@@ -9,8 +9,6 @@ offers.
 - Other languages implement the WebSocket protocol below. `pkg/protocol` is the
   reference frame codec.
 
-Items marked *planned* are not implemented yet.
-
 ## 1. Connections and sessions
 
 - Endpoint: `GET /v1/ws` with `Authorization: Bearer <token>` and
