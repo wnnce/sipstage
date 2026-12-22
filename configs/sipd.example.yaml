@@ -54,6 +54,8 @@ sip:
     #   skip_verify: false          # testing only: accept any server certificate
   allowed_sources: []        # SBC egress networks, e.g. [198.51.100.187/32]; empty accepts anyone
   user_agent: sipstage
+  # session_expires: 30m     # RFC 4028 SIP Session Timers (0 = disabled)
+  # min_se: 90s              # RFC 4028 minimum session interval (default 90s)
 
 media:
   bind_ip: 0.0.0.0

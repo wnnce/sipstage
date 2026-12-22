@@ -55,6 +55,7 @@ type Session struct {
 	offeredSRTP bool
 	// The SDPs of the initial negotiation; Reoffer compares against them.
 	localSDP  []byte
+	curSDP    atomic.Pointer[[]byte]
 	remoteSDP []byte
 
 	started    atomic.Bool
@@ -118,6 +119,7 @@ func (s *Session) Answer(offer []byte) ([]byte, error) {
 		return nil, err
 	}
 	s.localSDP, s.remoteSDP = s.ms.LocalSDP(true), offer
+	s.storeLocalSDP(s.localSDP)
 	return s.localSDP, nil
 }
 
@@ -129,6 +131,7 @@ func (s *Session) Offer() ([]byte, error) {
 		s.ms.SecureRTP = 0
 	}
 	s.localSDP = s.ms.LocalSDP(false)
+	s.storeLocalSDP(s.localSDP)
 	return s.localSDP, nil
 }
 
@@ -180,6 +183,7 @@ func (s *Session) Reoffer(offer []byte) ([]byte, error) {
 	ansDir := answerDirection(offered.direction)
 	s.txPaused.Store(ansDir == "recvonly" || ansDir == "inactive")
 	s.localSDP = sdpWithDirection(s.localSDP, ansDir)
+	s.storeLocalSDP(s.localSDP)
 	return s.localSDP, nil
 }
 
@@ -198,7 +202,21 @@ func (s *Session) HoldOffer(hold bool) ([]byte, error) {
 // ApplyHold implements port.Media.
 func (s *Session) ApplyHold(_ bool, localOffer []byte) {
 	s.localSDP = localOffer
+	s.storeLocalSDP(localOffer)
 	s.txPaused.Store(false)
+}
+
+// LocalSDP implements port.Media.
+func (s *Session) LocalSDP() []byte {
+	if p := s.curSDP.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (s *Session) storeLocalSDP(sdp []byte) {
+	cp := append([]byte(nil), sdp...)
+	s.curSDP.Store(&cp)
 }
 
 // useNegotiatedCodec sets up the codec agreed in SDP.

@@ -29,6 +29,13 @@ type Config struct {
 	AllowedSources []netip.Prefix `yaml:"allowed_sources"`
 	// UserAgent is sent in User-Agent and Server headers.
 	UserAgent string `yaml:"user_agent"`
+	// SessionExpires enables RFC 4028 SIP Session Timers when positive.
+	// Zero disables active session timer proposals; inbound INVITEs that
+	// explicitly carry Session-Expires are still negotiated.
+	SessionExpires time.Duration `yaml:"session_expires"`
+	// MinSE is the RFC 4028 minimum session interval (Min-SE). Zero defaults
+	// to 90s (or SessionExpires when smaller).
+	MinSE time.Duration `yaml:"min_se"`
 }
 
 // TransportConfig is one SIP listener.
@@ -79,6 +86,18 @@ func (c Config) Validate() error {
 		if ap, _ := netip.ParseAddrPort(t.Listen); ap.Addr().IsUnspecified() && !c.PublicIP.IsValid() {
 			return fmt.Errorf("sip: public_ip is required when %s listens on %s", t.Transport, t.Listen)
 		}
+	}
+	if c.SessionExpires < 0 || c.MinSE < 0 {
+		return errors.New("sip: session_expires and min_se must not be negative")
+	}
+	if c.SessionExpires > 0 && c.SessionExpires < time.Second {
+		return errors.New("sip: session_expires must be at least 1s")
+	}
+	if c.MinSE > 0 && c.MinSE < time.Second {
+		return errors.New("sip: min_se must be at least 1s")
+	}
+	if c.SessionExpires > 0 && c.MinSE > 0 && c.SessionExpires < c.MinSE {
+		return fmt.Errorf("sip: session_expires (%s) must be >= min_se (%s)", c.SessionExpires, c.MinSE)
 	}
 	return nil
 }

@@ -59,6 +59,9 @@ type DialogHandlers struct {
 	Refer func(referTo string, headers map[string][]string)
 	// Request handles any other in-dialog SIP request and returns the response to send.
 	Request func(ctx context.Context, req InboundRequest) sipstage.SIPRespondRequest
+	// LocalSDP returns the call's current local SDP (reflecting hold state),
+	// used when refreshing a session timer with re-INVITE.
+	LocalSDP func() []byte
 }
 
 // InboundDialog is the SIP side of an inbound call.
@@ -201,6 +204,8 @@ type Media interface {
 	HoldOffer(hold bool) ([]byte, error)
 	// ApplyHold updates local hold state after a hold/unhold re-INVITE succeeds.
 	ApplyHold(hold bool, localOffer []byte)
+	// LocalSDP returns the call's current local SDP.
+	LocalSDP() []byte
 	// Start begins sending and receiving RTP.
 	Start()
 	Codec() string

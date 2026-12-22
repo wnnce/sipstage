@@ -159,6 +159,12 @@ func (c *Call) start(first sipstage.Event) {
 		DTMF:    c.onDTMF,
 		Refer:   c.onRefer,
 		Request: c.onRequest,
+		LocalSDP: func() []byte {
+			if c.media != nil {
+				return c.media.LocalSDP()
+			}
+			return nil
+		},
 	})
 	s.engine.wg.Go(c.loop)
 }

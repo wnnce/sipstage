@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -155,38 +156,65 @@ func (s *Server) Dial(ctx context.Context, req sipstage.DialRequest, offer []byt
 		return nil, err
 	}
 
-	invite := sip.NewRequest(sip.INVITE, target)
-	invite.SetTransport(strings.ToUpper(transport))
-	if route != nil {
-		invite.AppendHeader(&sip.RouteHeader{Address: *route})
-	}
-
-	from := &sip.FromHeader{
-		DisplayName: req.DisplayName,
-		Address:     fromAddr,
-		Params:      sip.NewParams(),
-	}
-	from.Params.Add("tag", sip.GenerateTagN(16))
-	to := &sip.ToHeader{Address: sip.Uri{Scheme: "sip", User: target.User, Host: target.Host, Port: target.Port}}
-
 	// The Call-ID is chosen here so the dialog can be traced from the INVITE on.
-	callID := sip.CallIDHeader(rand.Text())
-	invite.AppendHeader(&callID)
-	invite.AppendHeader(from)
-	invite.AppendHeader(to)
-	invite.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
-	for _, h := range toHeaders(req.Headers) {
-		invite.AppendHeader(h)
+	callID := rand.Text()
+	fromTag := sip.GenerateTagN(16)
+	buildInvite := func(se, minSE time.Duration, cseq uint32) *sip.Request {
+		inv := sip.NewRequest(sip.INVITE, *target.Clone())
+		inv.SetTransport(strings.ToUpper(transport))
+		if route != nil {
+			inv.AppendHeader(&sip.RouteHeader{Address: *route.Clone()})
+		}
+		cid := sip.CallIDHeader(callID)
+		inv.AppendHeader(&cid)
+		if cseq > 0 {
+			inv.AppendHeader(&sip.CSeqHeader{SeqNo: cseq, MethodName: sip.INVITE})
+		}
+		from := &sip.FromHeader{
+			DisplayName: req.DisplayName,
+			Address:     *fromAddr.Clone(),
+			Params:      sip.NewParams(),
+		}
+		from.Params.Add("tag", fromTag)
+		to := &sip.ToHeader{Address: sip.Uri{Scheme: "sip", User: target.User, Host: target.Host, Port: target.Port}}
+		inv.AppendHeader(from)
+		inv.AppendHeader(to)
+		inv.AppendHeader(sip.NewHeader("Allow", supportedAllow))
+		inv.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		if se > 0 {
+			inv.AppendHeader(sip.NewHeader("Supported", "timer"))
+			inv.AppendHeader(sip.NewHeader("Session-Expires", strconv.FormatUint(uint64(durationSeconds(se)), 10)))
+			inv.AppendHeader(sip.NewHeader("Min-SE", strconv.FormatUint(uint64(durationSeconds(minSE)), 10)))
+		}
+		for _, h := range toHeaders(req.Headers) {
+			inv.AppendHeader(h)
+		}
+		inv.SetBody(offer)
+		return inv
 	}
-	invite.SetBody(offer)
 
-	d := &OutDialog{invite: invite, username: req.Username, password: req.Password, srv: s, forget: func() {}}
+	initSE := s.cfg.SessionExpires
+	initMinSE := effectiveMinSE(s.cfg)
+	invite := buildInvite(initSE, initMinSE, 0)
+
+	d := &OutDialog{
+		invite:         invite,
+		buildInvite:    buildInvite,
+		t:              t,
+		username:       req.Username,
+		password:       req.Password,
+		sessionExpires: initSE,
+		minSE:          initMinSE,
+		srv:            s,
+		forget:         func() {},
+	}
+	toAddr := sip.Uri{Scheme: "sip", User: target.User, Host: target.Host, Port: target.Port}
 	d.info = sipstage.CallInfo{
 		Number:     target.User,
-		From:       from.Address.String(),
-		To:         to.Address.String(),
+		From:       fromAddr.String(),
+		To:         toAddr.String(),
 		RequestURI: target.String(),
-		SIPCallID:  callID.Value(),
+		SIPCallID:  callID,
 		Transport:  t.name,
 		Codecs:     sdpCodecs(offer),
 	}
@@ -208,15 +236,21 @@ type OutDialog struct {
 	traceBuffer
 	handlers
 
-	dlg        *sipgo.DialogClientSession
-	invite     *sip.Request
-	info       sipstage.CallInfo
-	username   string
-	password   string
-	unregister func()
-	forget     func() // set once answered; see Server.establish
-	srv        *Server
-	closeOnce  sync.Once
+	dlg            *sipgo.DialogClientSession
+	invite         *sip.Request
+	buildInvite    func(se, minSE time.Duration, cseq uint32) *sip.Request
+	t              *transport
+	info           sipstage.CallInfo
+	username       string
+	password       string
+	sessionExpires time.Duration
+	minSE          time.Duration
+	timerSpec      sessionTimerSpec
+	remoteAllowUpd bool
+	unregister     func()
+	forget         func() // set once answered; see Server.establish
+	srv            *Server
+	closeOnce      sync.Once
 }
 
 // Info implements port.OutboundDialog.
@@ -224,7 +258,7 @@ func (d *OutDialog) Info() sipstage.CallInfo { return d.info }
 
 // WaitAnswer implements port.OutboundDialog.
 func (d *OutDialog) WaitAnswer(ctx context.Context, onProgress func(code int, reason string, sdp []byte)) ([]byte, error) {
-	err := d.dlg.WaitAnswer(ctx, sipgo.AnswerOptions{
+	opts := sipgo.AnswerOptions{
 		Username: d.username,
 		Password: d.password,
 		OnResponse: func(res *sip.Response) error {
@@ -233,15 +267,42 @@ func (d *OutDialog) WaitAnswer(ctx context.Context, onProgress func(code int, re
 			}
 			return nil
 		},
-	})
-	var rejected *sipgo.ErrDialogResponse
-	if errors.As(err, &rejected) {
-		return nil, &port.RejectedError{Code: rejected.Res.StatusCode, Reason: rejected.Res.Reason}
 	}
-	if err != nil {
-		return nil, fmt.Errorf("sip: wait answer: %w", err)
+	for attempt := range 2 {
+		err := d.dlg.WaitAnswer(ctx, opts)
+		var rejected *sipgo.ErrDialogResponse
+		if errors.As(err, &rejected) {
+			// RFC 4028 §7.3: on 422 Session Interval Too Small, retry once using Min-SE.
+			if attempt == 0 && rejected.Res.StatusCode == 422 && d.buildInvite != nil {
+				if minSec := parseHeaderSeconds(rejected.Res.GetHeader("Min-SE")); minSec > 0 {
+					bumped := time.Duration(minSec) * time.Second
+					if bumped > d.sessionExpires {
+						d.sessionExpires = bumped
+						if bumped > d.minSE {
+							d.minSE = bumped
+						}
+						_ = d.dlg.Close()
+						retryInv := d.buildInvite(d.sessionExpires, d.minSE, 2)
+						d.invite = retryInv
+						dlg, werr := d.t.clientDialogs.WriteInvite(ctx, retryInv)
+						if werr != nil {
+							return nil, fmt.Errorf("sip: retry INVITE after 422: %w", werr)
+						}
+						d.dlg = dlg
+						continue
+					}
+				}
+			}
+			return nil, &port.RejectedError{Code: rejected.Res.StatusCode, Reason: rejected.Res.Reason}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("sip: wait answer: %w", err)
+		}
+		break
 	}
 	d.forget = d.srv.establish(roleUAC, d.dlg.ID, &d.handlers)
+	d.timerSpec = negotiateUAC(d.dlg.InviteResponse)
+	d.remoteAllowUpd = allowUpdate(d.dlg.InviteResponse)
 	return d.dlg.InviteResponse.Body(), nil
 }
 
@@ -250,7 +311,33 @@ func (d *OutDialog) Ack(ctx context.Context) error {
 	if err := d.dlg.Ack(ctx); err != nil {
 		return fmt.Errorf("sip: ack: %w", err)
 	}
+	if d.timerSpec.active() {
+		d.startTimer(d.timerSpec)
+	}
 	return nil
+}
+
+func (d *OutDialog) startTimer(spec sessionTimerSpec) {
+	st := startSessionTimer(
+		d.dlg.Context(),
+		spec.interval,
+		spec.refresher == "uac",
+		d.srv.log,
+		func(ctx context.Context, interval time.Duration) (time.Duration, bool, error) {
+			target, err := d.remoteTarget()
+			if err != nil {
+				return 0, false, err
+			}
+			return sendSessionRefresh(
+				ctx, d.dlg, target, "uac",
+				interval, effectiveMinSE(d.srv.cfg), d.remoteAllowUpd, d.get().LocalSDP,
+			)
+		},
+		func(ctx context.Context) {
+			_ = d.Bye(ctx, nil)
+		},
+	)
+	d.timer.Store(st)
 }
 
 // remoteTarget is where requests inside the dialog go: the callee's

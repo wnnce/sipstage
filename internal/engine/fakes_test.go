@@ -157,6 +157,7 @@ func (m *fakeMedia) Reoffer(offer []byte) ([]byte, error) {
 }
 func (m *fakeMedia) HoldOffer(bool) ([]byte, error) { return []byte("offer"), nil }
 func (m *fakeMedia) ApplyHold(bool, []byte)         {}
+func (m *fakeMedia) LocalSDP() []byte               { return []byte("answer") }
 func (m *fakeMedia) Start()                         {}
 func (m *fakeMedia) Codec() string                  { return "PCMA" }
 func (m *fakeMedia) SRTP() bool                     { return m.opts.SRTP == sipstage.SRTPRequired }

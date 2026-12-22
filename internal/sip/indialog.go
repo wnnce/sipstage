@@ -18,10 +18,12 @@ import (
 	"github.com/wnnce/sipstage/pkg/sipstage"
 )
 
-// handlers holds the engine's handlers for requests inside an established
-// dialog. Dialog and OutDialog embed it.
+// handlers holds the engine's handlers and optional RFC 4028 session timer
+// for requests inside an established dialog. Dialog and OutDialog embed it.
 type handlers struct {
-	h atomic.Pointer[port.DialogHandlers]
+	h     atomic.Pointer[port.DialogHandlers]
+	timer atomic.Pointer[sessionTimer]
+	role  string // "uac" or "uas", set by establish
 }
 
 // Handle implements port.Dialog.
@@ -46,24 +48,35 @@ const (
 // establish registers an established dialog under its role and sipgo ID so
 // requests inside it reach its call.
 func (s *Server) establish(role, id string, d *handlers) (forget func()) {
+	d.role = strings.TrimSuffix(role, ":")
 	key := role + id
 	s.established.Store(key, d)
 	return func() { s.established.CompareAndDelete(key, d) }
+}
+
+// inDialogEntry finds the established dialog entry of an in-dialog request.
+// Requests that match no dialog get 481.
+func (s *Server) inDialogEntry(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) (*handlers, bool) {
+	for _, key := range dialogKeys(req) {
+		if d, ok := s.established.Load(key); ok {
+			return d.(*handlers), true
+		}
+	}
+	s.stray.Add(1)
+	s.log.InfoContext(ctx, "request matched no dialog")
+	s.reply(ctx, req, tx, 481, "Call/Transaction Does Not Exist")
+	return nil, false
 }
 
 // inDialog finds the dialog of an in-dialog request, received either as
 // the callee (UAS) or the caller (UAC) of the dialog. Requests that match
 // no dialog get 481.
 func (s *Server) inDialog(ctx context.Context, req *sip.Request, tx sip.ServerTransaction) (port.DialogHandlers, bool) {
-	for _, key := range dialogKeys(req) {
-		if d, ok := s.established.Load(key); ok {
-			return d.(*handlers).get(), true
-		}
+	d, ok := s.inDialogEntry(ctx, req, tx)
+	if !ok {
+		return port.DialogHandlers{}, false
 	}
-	s.stray.Add(1)
-	s.log.InfoContext(ctx, "request matched no dialog")
-	s.reply(ctx, req, tx, 481, "Call/Transaction Does Not Exist")
-	return port.DialogHandlers{}, false
+	return d.get(), true
 }
 
 // dialogKeys returns the keys a request's dialog may be established under:
@@ -96,13 +109,36 @@ func requestContext(req *sip.Request) context.Context {
 // goes on. An UPDATE without SDP only refreshes the session.
 func (s *Server) onReoffer(req *sip.Request, tx sip.ServerTransaction) {
 	ctx := requestContext(req)
-	h, ok := s.inDialog(ctx, req, tx)
+	entry, ok := s.inDialogEntry(ctx, req, tx)
 	if !ok {
 		return
 	}
+	h := entry.get()
+
+	var timerSpec sessionTimerSpec
+	if req.GetHeader("Session-Expires") != nil {
+		var tooSmall time.Duration
+		timerSpec, tooSmall = negotiateUAS(req, s.cfg)
+		if tooSmall > 0 {
+			res := sip.NewResponseFromRequest(req, 422, "Session Interval Too Small", nil)
+			res.AppendHeader(sip.NewHeader("Min-SE", strconv.FormatUint(uint64(durationSeconds(tooSmall)), 10)))
+			if err := tx.Respond(res); err != nil {
+				s.log.WarnContext(ctx, "send response failed", "code", 422, "err", err)
+			}
+			return
+		}
+	}
+
 	if req.Method == sip.UPDATE && len(req.Body()) == 0 {
 		s.log.DebugContext(ctx, "session refreshed")
-		s.reply(ctx, req, tx, 200, "OK")
+		res := sip.NewResponseFromRequest(req, 200, "OK", nil)
+		appendTimerResponseHeaders(res, timerSpec)
+		if err := tx.Respond(res); err != nil {
+			s.log.WarnContext(ctx, "send response failed", "code", 200, "err", err)
+		}
+		if timerSpec.active() {
+			entry.timer.Load().reset(timerSpec.interval, timerSpec.refresher == entry.role)
+		}
 		return
 	}
 	answer, err := reoffer(h, req.Method.String(), req.Body())
@@ -115,8 +151,12 @@ func (s *Server) onReoffer(req *sip.Request, tx sip.ServerTransaction) {
 		res.AppendHeader(sip.HeaderClone(&t.contact))
 	}
 	res.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	appendTimerResponseHeaders(res, timerSpec)
 	if err := tx.Respond(res); err != nil {
 		s.log.WarnContext(ctx, "send response failed", "code", 200, "err", err)
+	}
+	if timerSpec.active() {
+		entry.timer.Load().reset(timerSpec.interval, timerSpec.refresher == entry.role)
 	}
 }
 
