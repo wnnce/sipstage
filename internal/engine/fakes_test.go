@@ -309,25 +309,45 @@ func (f *fakeDialer) Dial(_ context.Context, req sipstage.DialRequest, _ []byte)
 	return d, nil
 }
 
-// Target parses sip[s]:user@host[:port][;transport=x] well enough for the
+// Target parses sip[s]:[user@]host[:port][;transport=x] well enough for the
 // tests; internal/sip has the real parser.
-func (f *fakeDialer) Target(uri string) (port.DialTarget, error) {
-	transport := sipstage.TransportUDP
-	rest, ok := strings.CutPrefix(uri, "sip:")
-	if !ok {
-		rest, ok = strings.CutPrefix(uri, "sips:")
-		transport = sipstage.TransportTLS
+func (f *fakeDialer) Target(uri, proxy string) (port.DialTarget, error) {
+	parse := func(raw string, requireUser bool) (port.DialTarget, error) {
+		transport := sipstage.TransportUDP
+		rest, ok := strings.CutPrefix(raw, "sip:")
+		if !ok {
+			rest, ok = strings.CutPrefix(raw, "sips:")
+			transport = sipstage.TransportTLS
+		}
+		if !ok {
+			return port.DialTarget{}, fmt.Errorf("fake: %q: %w", raw, sipstage.ErrInvalidArgument)
+		}
+		hostport := rest
+		if _, hp, found := strings.Cut(rest, "@"); found {
+			hostport = hp
+		} else if requireUser {
+			return port.DialTarget{}, fmt.Errorf("fake: %q: %w", raw, sipstage.ErrInvalidArgument)
+		}
+		hostport, params, _ := strings.Cut(hostport, ";")
+		host, _, _ := strings.Cut(hostport, ":")
+		if host == "" {
+			return port.DialTarget{}, fmt.Errorf("fake: %q: %w", raw, sipstage.ErrInvalidArgument)
+		}
+		for p := range strings.SplitSeq(params, ";") {
+			if v, ok := strings.CutPrefix(p, "transport="); ok {
+				transport = v
+			}
+		}
+		return port.DialTarget{Host: host, Transport: transport}, nil
 	}
-	_, hostport, found := strings.Cut(rest, "@")
-	if !ok || !found {
-		return port.DialTarget{}, fmt.Errorf("fake: %q: %w", uri, sipstage.ErrInvalidArgument)
+	target, err := parse(uri, true)
+	if err != nil {
+		return port.DialTarget{}, err
 	}
-	hostport, params, _ := strings.Cut(hostport, ";")
-	host, _, _ := strings.Cut(hostport, ":")
-	if v, ok := strings.CutPrefix(params, "transport="); ok {
-		transport = v
+	if proxy != "" {
+		return parse(proxy, false)
 	}
-	return port.DialTarget{Host: host, Transport: transport}, nil
+	return target, nil
 }
 
 func (f *fakeDialer) last() *fakeOutDialog {

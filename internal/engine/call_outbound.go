@@ -31,7 +31,7 @@ func (s *Session) Dial(ctx context.Context, req sipstage.DialRequest) (sipstage.
 	if dialer == nil {
 		return nil, fmt.Errorf("engine: dialing is not configured: %w", sipstage.ErrInvalidArgument)
 	}
-	target, err := dialer.Target(req.Target)
+	target, err := dialer.Target(req.Target, req.Proxy)
 	if err != nil {
 		return nil, fmt.Errorf("engine: %w", err)
 	}

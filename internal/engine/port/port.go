@@ -86,9 +86,10 @@ type DialTarget struct {
 
 // Dialer places outbound calls.
 type Dialer interface {
-	// Target parses a target URI. A target that cannot be dialled returns
-	// an error wrapping sipstage.ErrInvalidArgument.
-	Target(uri string) (DialTarget, error)
+	// Target parses a target URI and optional outbound proxy URI, returning
+	// the effective next-hop host and transport. An invalid URI returns an
+	// error wrapping sipstage.ErrInvalidArgument.
+	Target(uri, proxy string) (DialTarget, error)
 	// Dial sends an INVITE carrying offer and returns once it is on its way.
 	Dial(ctx context.Context, req sipstage.DialRequest, offer []byte) (OutboundDialog, error)
 }

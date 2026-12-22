@@ -185,17 +185,47 @@ func TestTarget(t *testing.T) {
 		"sip:100@10.0.0.1;lr;transport=tcp":                               {Host: "10.0.0.1", Transport: "tcp"},
 		"sips:echo-test@10.0.0.1":                                         {Host: "10.0.0.1", Transport: "tls"},
 	} {
-		got, err := s.Target(uri)
+		got, err := s.Target(uri, "")
 		require.NoError(t, err, uri)
 		assert.Equal(t, want, got, uri)
 	}
+	// Proxy overrides the next-hop host and transport while Target stays the Request-URI.
+	got, err := s.Target("sip:100@pbx.example.com", "sip:198.51.100.10:5060;transport=tcp")
+	require.NoError(t, err)
+	assert.Equal(t, port.DialTarget{Host: "198.51.100.10", Transport: "tcp"}, got)
+
+	_, route, transport, host, err := resolveRoute("sip:100@pbx.example.com", "sip:198.51.100.10:5060")
+	require.NoError(t, err)
+	require.NotNil(t, route)
+	assert.True(t, route.UriParams.Has("lr"), "proxy Route header gets RFC 3261 loose routing")
+	assert.Equal(t, "udp", transport)
+	assert.Equal(t, "198.51.100.10", host)
+
 	for _, bad := range []string{
 		"tel:+8610", "echo-test@192.0.2.4", "sip:@10.0.0.1", "sip:100", "sip:100@10.0.0.1;transport=sctp",
 		"sips:100@10.0.0.1;transport=udp",
 	} {
-		_, err := s.Target(bad)
+		_, err := s.Target(bad, "")
 		assert.ErrorIs(t, err, sipstage.ErrInvalidArgument, bad)
 	}
+	_, err = s.Target("sip:100@pbx.example.com", "http://198.51.100.10")
+	assert.ErrorIs(t, err, sipstage.ErrInvalidArgument)
+
+	// From accepts bare user, user@domain, or full SIP URI.
+	u, err := parseFrom("", "192.0.2.1")
+	require.NoError(t, err)
+	assert.Equal(t, "sip:sipstage@192.0.2.1", u.String())
+	u, err = parseFrom("alice", "192.0.2.1")
+	require.NoError(t, err)
+	assert.Equal(t, "sip:alice@192.0.2.1", u.String())
+	u, err = parseFrom("alice@pbx.example.com", "192.0.2.1")
+	require.NoError(t, err)
+	assert.Equal(t, "sip:alice@pbx.example.com", u.String())
+	u, err = parseFrom("sips:alice@pbx.example.com:5061", "192.0.2.1")
+	require.NoError(t, err)
+	assert.Equal(t, "sips:alice@pbx.example.com:5061", u.String())
+	_, err = parseFrom("alice@", "192.0.2.1")
+	assert.ErrorIs(t, err, sipstage.ErrInvalidArgument)
 }
 
 func TestParseDTMF(t *testing.T) {

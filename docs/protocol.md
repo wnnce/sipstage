@@ -140,7 +140,7 @@ All durations in JSON are integer nanoseconds.
 | `session.close` | none | none; the session ends and the connection closes |
 | `number.reserve` | `{"number"?, "ttl"?, "max_calls"?, "labels"?}` | the reservation |
 | `number.release` | `{"number"}` | none |
-| `call.dial` | `{"target", "from"?, "display_name"?, "headers"?, "timeout"?, "username"?, "password"?, "srtp"?}` | the call (`direction: outbound`) |
+| `call.dial` | `{"target", "proxy"?, "from"?, "display_name"?, "headers"?, "timeout"?, "username"?, "password"?, "srtp"?}` | the call (`direction: outbound`) |
 
 Session options:
 
@@ -162,14 +162,20 @@ Codec rules:
 
 Dialing:
 - `target` looks like `sip:1000@198.51.100.10:5060`.
+- `proxy` is an optional outbound proxy SIP URI (e.g. `sip:198.51.100.10:5060;transport=tcp`).
+  When set, the INVITE carries a loose-routing `Route` header to the proxy
+  while `Request-URI` stays `target`; the proxy selects the transport and is
+  checked against `dial_targets`.
+- `from` accepts a user part (`"alice"`), `"user@domain"`, or a full `sip:` /
+  `sips:` URI.
 - UDP is the default. `;transport=tcp`, `;transport=tls` or a `sips:` URI
   selects TCP or TLS. The platform must be listening on that transport,
   otherwise the result is `invalid_argument`.
 - `srtp` is `off`, `optional` or `required` and overrides the transport's
   setting. If the answer doesn't match, the call is hung up and the end cause
   explains why.
-- The target host must be within the token's `dial_targets`, otherwise
-  `dial_forbidden`.
+- The next-hop host (`proxy` when set, otherwise `target`) must be within the
+  token's `dial_targets`, otherwise `dial_forbidden`.
 - `timeout` is how long to wait for an answer (default 60 s). After that the
   platform sends CANCEL and the call ends with `no_answer`.
 - On 401 or 407 the platform answers the digest challenge with `username` and

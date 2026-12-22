@@ -101,10 +101,17 @@ type Reservation struct {
 type DialRequest struct {
 	// Target is the SIP URI to call, e.g. "sip:echo-test@198.51.100.187:5060".
 	// Add ";transport=tcp" or ";transport=tls" (or use "sips:") to call over
-	// TCP or TLS; the platform must listen on that transport. The host must
-	// be in the caller's dial targets.
+	// TCP or TLS; the platform must listen on that transport. The host (or
+	// Proxy's host, when Proxy is set) must be in the caller's dial targets.
 	Target string `json:"target"`
-	// From is the user part of the From URI. Defaults to "sipstage".
+	// Proxy is an optional outbound proxy SIP URI (e.g.
+	// "sip:198.51.100.10:5060;transport=tcp"). When set, the INVITE is sent
+	// to the proxy with a loose-routing Route header while Request-URI keeps
+	// Target. Proxy selects the SIP transport and is checked against
+	// dial_targets.
+	Proxy string `json:"proxy,omitempty"`
+	// From is the user part, "user@domain", or full SIP URI of the From
+	// header. Defaults to "sipstage" at the transport's public address.
 	From string `json:"from,omitempty"`
 	// DisplayName is the From display name.
 	DisplayName string `json:"display_name,omitempty"`

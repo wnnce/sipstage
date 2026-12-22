@@ -402,6 +402,40 @@ func TestSessionCodecsAreChecked(t *testing.T) {
 	assert.ErrorIs(t, err, sipstage.ErrInvalidArgument, "G.722 cannot be passed through as G.711")
 }
 
+// Dialing with an outbound proxy sends the INVITE to the proxy with a
+// loose-routing Route header while keeping the Request-URI and From domain.
+func TestDialThroughOutboundProxy(t *testing.T) {
+	p := startPlatform(t)
+	callee, calleeEvents, number := openSession(t, p, sipstage.SessionOptions{Audio: sipstage.AudioNone})
+	caller, err := p.Open(t.Context(), sipstage.SessionOptions{Audio: sipstage.AudioNone})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = caller.Close() })
+	callerEvents := eventStream(t, caller)
+
+	proxyAddr := p.SIPAddr(sipstage.TransportUDP).String()
+	out, err := caller.Dial(t.Context(), sipstage.DialRequest{
+		Target: "sip:" + number + "@pbx.example.com",
+		Proxy:  "sip:" + proxyAddr,
+		From:   "alice@tenant.example.com",
+	})
+	require.NoError(t, err)
+
+	incoming := waitFor(t, calleeEvents, sipstage.KindCallIncoming).(*sipstage.CallIncoming)
+	assert.Equal(t, "sip:"+number+"@pbx.example.com", incoming.RequestURI)
+	assert.Equal(t, "sip:alice@tenant.example.com", incoming.From)
+	require.NotEmpty(t, incoming.Headers["Route"])
+	assert.Contains(t, incoming.Headers["Route"][0], proxyAddr)
+	assert.Contains(t, incoming.Headers["Route"][0], ";lr")
+
+	in, _ := callee.Call(incoming.CallID)
+	require.NoError(t, in.Answer(t.Context()))
+	waitFor(t, callerEvents, sipstage.KindCallAnswered)
+
+	require.NoError(t, out.Hangup(t.Context()))
+	waitFor(t, calleeEvents, sipstage.KindCallEnded)
+	waitFor(t, callerEvents, sipstage.KindCallEnded)
+}
+
 // lastStats returns the latest media.stats of a session.
 func lastStats(l *eventLog) sipstage.RTPStats {
 	var st sipstage.RTPStats
