@@ -597,6 +597,25 @@ func MarshalEventJSON(e sipstage.Event) ([]byte, error) {
 	return payload, nil
 }
 
+// UnmarshalEventJSON decodes a platform event JSON object carrying a "type"
+// discriminator (as returned by the REST event log endpoint).
+func UnmarshalEventJSON(payload []byte) (sipstage.Event, error) {
+	var head struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(payload, &head); err != nil {
+		return nil, fmt.Errorf("protocol: decode event: %w", err)
+	}
+	e, ok := sipstage.NewEvent(head.Type)
+	if !ok {
+		return nil, fmt.Errorf("protocol: unknown event type %q", head.Type)
+	}
+	if err := json.Unmarshal(payload, e); err != nil {
+		return nil, fmt.Errorf("protocol: decode %s: %w", head.Type, err)
+	}
+	return e, nil
+}
+
 func marshalAckJSON(id string, result any) ([]byte, error) {
 	ack := wireAck{Type: KindAck, ID: id}
 	if result != nil {
@@ -636,12 +655,9 @@ func decodeEventOrAckJSON(payload []byte) (ServerMessage, error) {
 			},
 		}, nil
 	}
-	e, ok := sipstage.NewEvent(head.Type)
-	if !ok {
-		return nil, fmt.Errorf("protocol: unknown event type %q", head.Type)
-	}
-	if err := json.Unmarshal(payload, e); err != nil {
-		return nil, fmt.Errorf("protocol: decode %s: %w", head.Type, err)
+	e, err := UnmarshalEventJSON(payload)
+	if err != nil {
+		return nil, err
 	}
 	return EventMessage{Event: e}, nil
 }

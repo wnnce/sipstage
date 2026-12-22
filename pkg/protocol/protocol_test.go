@@ -206,6 +206,13 @@ func TestMarshalEventJSON(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &generic))
 	assert.Equal(t, "call.ended", generic["type"])
 	assert.InDelta(t, 2e9, generic["ts_ns"], 0)
+
+	got, err := UnmarshalEventJSON(raw)
+	require.NoError(t, err)
+	assert.Equal(t, in, got)
+
+	_, err = UnmarshalEventJSON([]byte(`{"type":"unknown.event"}`))
+	assert.Error(t, err)
 }
 
 func FuzzDecode(f *testing.F) {
