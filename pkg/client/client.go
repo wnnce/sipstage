@@ -1,6 +1,6 @@
 // Package client implements sipstage.Platform against a remote sipd over
-// its WebSocket protocol. Business programs use it exactly like
-// pkg/sipstage/local.
+// its WebSocket protocol and wraps the consumer REST and admin HTTP APIs.
+// Business programs use it just like pkg/sipstage/local.
 package client
 
 import (
@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/lxzan/gws"
@@ -16,13 +18,16 @@ import (
 	"github.com/wnnce/sipstage/pkg/sipstage"
 )
 
-// Client connects to a sipd API endpoint.
+// Client connects to a sipd API endpoint for both WebSocket sessions and
+// REST calls.
 type Client struct {
-	url       string
+	url       string // WebSocket endpoint, e.g. "ws://host:8080/v1/ws"
+	httpBase  string // HTTP origin (+ optional prefix), e.g. "http://host:8080"
 	token     string
 	log       *slog.Logger
 	reconnect bool
 	proto     protocol.Factory
+	http      *http.Client
 }
 
 var _ sipstage.Platform = (*Client)(nil)
@@ -50,20 +55,77 @@ func WithProtocol(f protocol.Factory) Option {
 	}
 }
 
-// New returns a client for url (e.g. "ws://host:8080/v1/ws") authenticating
-// with token.
-func New(url, token string, opts ...Option) *Client {
+// WithHTTPClient sets the *http.Client used for REST API requests.
+// Defaults to a fresh *http.Client using http.DefaultTransport.
+func WithHTTPClient(hc *http.Client) Option {
+	return func(c *Client) {
+		if hc != nil {
+			c.http = hc
+		}
+	}
+}
+
+// New returns a client for endpoint authenticating with token.
+// endpoint may be a WebSocket URL (e.g. "ws://host:8080/v1/ws") or an HTTP
+// base URL (e.g. "http://host:8080" or "https://sip.example.com"); both
+// WebSocket sessions and REST API calls work on the returned Client.
+func New(endpoint, token string, opts ...Option) *Client {
+	wsURL, httpBase := resolveEndpoints(endpoint)
 	c := &Client{
-		url:       url,
+		url:       wsURL,
+		httpBase:  httpBase,
 		token:     token,
 		log:       slog.New(slog.DiscardHandler),
 		reconnect: true,
 		proto:     protocol.NewBinaryV1,
+		http:      &http.Client{},
 	}
 	for _, o := range opts {
 		o(c)
 	}
 	return c
+}
+
+// resolveEndpoints derives both the WebSocket URL and HTTP base URL from
+// either an http(s):// base URL or a ws(s)://.../v1/ws URL.
+func resolveEndpoints(raw string) (wsURL, httpBase string) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw, strings.TrimRight(raw, "/")
+	}
+
+	httpScheme, wsScheme := u.Scheme, u.Scheme
+	switch strings.ToLower(u.Scheme) {
+	case "ws":
+		httpScheme, wsScheme = "http", "ws"
+	case "wss":
+		httpScheme, wsScheme = "https", "wss"
+	case "http":
+		httpScheme, wsScheme = "http", "ws"
+	case "https":
+		httpScheme, wsScheme = "https", "wss"
+	}
+
+	basePath := strings.TrimRight(u.Path, "/")
+	if p, ok := strings.CutSuffix(basePath, "/v1/ws"); ok {
+		basePath = p
+	} else if p, ok := strings.CutSuffix(basePath, "/v1"); ok {
+		basePath = p
+	}
+
+	hu := *u
+	hu.Scheme = httpScheme
+	hu.Path = basePath
+	hu.RawPath = ""
+	hu.RawQuery = ""
+	hu.Fragment = ""
+
+	wu := *u
+	wu.Scheme = wsScheme
+	wu.Path = basePath + "/v1/ws"
+	wu.RawPath = ""
+
+	return wu.String(), strings.TrimRight(hu.String(), "/")
 }
 
 // Open implements sipstage.Platform.
